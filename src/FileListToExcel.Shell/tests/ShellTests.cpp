@@ -2,6 +2,7 @@
 #include <shlobj.h>
 #include <shellapi.h>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -23,8 +24,10 @@ void Hr(HRESULT value, const char* name) { Check(SUCCEEDED(value), name); }
 class DropData final : public IDataObject {
     std::atomic<ULONG> references_{1};
     std::vector<std::wstring> paths_;
+    std::vector<BYTE> raw_;
 public:
     explicit DropData(std::vector<std::wstring> paths) : paths_(std::move(paths)) {}
+    explicit DropData(std::vector<BYTE> raw) : raw_(std::move(raw)) {}
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** result) override {
         if (!result) return E_POINTER;
         *result = nullptr;
@@ -37,6 +40,20 @@ public:
     HRESULT STDMETHODCALLTYPE GetData(FORMATETC* format, STGMEDIUM* output) override {
         if (!format || !output) return E_POINTER;
         if (format->cfFormat != CF_HDROP || !(format->tymed & TYMED_HGLOBAL)) return DV_E_FORMATETC;
+        if (!raw_.empty()) {
+            HGLOBAL memory = GlobalAlloc(GHND, raw_.size());
+            if (!memory) return E_OUTOFMEMORY;
+            void* target = GlobalLock(memory);
+            if (!target) { GlobalFree(memory); return E_OUTOFMEMORY; }
+            // Allocator padding must not accidentally terminate a malformed list.
+            memset(target, 0xff, GlobalSize(memory));
+            memcpy(target, raw_.data(), raw_.size());
+            GlobalUnlock(memory);
+            *output = {};
+            output->tymed = TYMED_HGLOBAL;
+            output->hGlobal = memory;
+            return S_OK;
+        }
         size_t characters = 1;
         for (const auto& path : paths_) characters += path.size() + 1;
         HGLOBAL memory = GlobalAlloc(GHND, sizeof(DROPFILES) + characters * sizeof(wchar_t));
@@ -110,6 +127,12 @@ struct Extension {
         Hr(init->QueryInterface(IID_IContextMenu, reinterpret_cast<void**>(&menu)), "Get IContextMenu");
     }
     ~Extension() { if (menu) menu->Release(); if (init) init->Release(); }
+    HRESULT InitializeRaw(std::vector<BYTE> raw) {
+        auto* data = new DropData(std::move(raw));
+        HRESULT hr = init->Initialize(nullptr, data, nullptr);
+        data->Release();
+        return hr;
+    }
     void Select(const std::vector<std::wstring>& paths) {
         auto* data = new DropData(paths);
         HRESULT hr = init->Initialize(nullptr, data, nullptr);
@@ -238,6 +261,51 @@ void TestDispatch(Extension& extension, Fixture& fixture, const std::vector<std:
     input.close();
     SetEnvironmentVariableW(L"FILELISTTOEXCEL_TEST_CAPTURE", nullptr);
 }
+
+std::vector<BYTE> MakeDrop(BOOL wide, const void* names, size_t length, DWORD padding = 0) {
+    DROPFILES header{};
+    header.pFiles = static_cast<DWORD>(sizeof(header)) + padding;
+    header.fWide = wide;
+    std::vector<BYTE> bytes(header.pFiles + length);
+    memcpy(bytes.data(), &header, sizeof(header));
+    memcpy(bytes.data() + header.pFiles, names, length);
+    return bytes;
+}
+
+void TestDropFormats(Extension& extension, Fixture& fixture, bool dispatch) {
+    constexpr char ansiNames[] = "C:\\selection\\one.txt\0C:\\selection\\name-\xC2\xA3.txt\0";
+    Hr(extension.InitializeRaw(MakeDrop(FALSE, ansiNames, sizeof(ansiNames))), "Read ANSI drop");
+    extension.CheckMenu(2, L"파일 목록을 Excel로", L"선택 파일 중 중복 찾기", L"filelisttoexcelduplicatefiles");
+    if (dispatch) {
+        const char* second = ansiNames + strlen(ansiNames) + 1;
+        wchar_t decoded[128]{};
+        Check(MultiByteToWideChar(CP_ACP, 0, second, -1, decoded, 128) > 0, "Decode ANSI fixture");
+        TestDispatch(extension, fixture, {L"C:\\selection\\one.txt", decoded}, "files", 0);
+    }
+    constexpr wchar_t wideName[] = L"C:\\selection\\한글-\U0001F600.txt\0";
+    Hr(extension.InitializeRaw(MakeDrop(TRUE, wideName, sizeof(wideName), 1)), "Read unaligned Unicode drop");
+    extension.CheckMenu(2, L"파일 목록을 Excel로", L"같은 파일 찾기", L"filelisttoexcelmatches");
+    if (dispatch) TestDispatch(extension, fixture, {wideName}, "files", 0);
+
+    Check(extension.InitializeRaw({1}) == E_INVALIDARG, "Reject short DROPFILES header");
+    auto badOffset = MakeDrop(TRUE, wideName, sizeof(wideName));
+    DWORD offset = MAXDWORD;
+    memcpy(badOffset.data(), &offset, sizeof(offset));
+    Check(extension.InitializeRaw(std::move(badOffset)) == E_INVALIDARG, "Reject invalid list offset");
+    constexpr wchar_t noFinalNul[] = L"C:\\short.txt";
+    Check(extension.InitializeRaw(MakeDrop(TRUE, noFinalNul, sizeof(noFinalNul))) == E_INVALIDARG,
+        "Require final empty string");
+    constexpr wchar_t empty[] = L"\0";
+    Check(extension.InitializeRaw(MakeDrop(TRUE, empty, sizeof(empty))) == E_INVALIDARG, "Reject empty selection");
+    std::wstring longName(32768, L'a');
+    longName.append(2, L'\0');
+    Check(extension.InitializeRaw(MakeDrop(TRUE, longName.data(), longName.size() * sizeof(wchar_t))) == E_INVALIDARG,
+        "Reject overlong path");
+    std::vector<char> tooMany(2 * (filelist::MaximumPaths + 1) + 1, '\0');
+    for (size_t i = 0; i + 1 < tooMany.size(); i += 2) tooMany[i] = 'x';
+    Check(extension.InitializeRaw(MakeDrop(FALSE, tooMany.data(), tooMany.size())) == E_INVALIDARG,
+        "Reject selection exceeding path limit");
+}
 }
 
 int wmain(int argc, wchar_t** argv) {
@@ -278,6 +346,7 @@ int wmain(int argc, wchar_t** argv) {
         {
             Extension extension(factory);
             Check(extension.init->Initialize(nullptr, nullptr, nullptr) == E_INVALIDARG, "Reject missing input");
+            TestDropFormats(extension, fixture, dispatch);
             extension.Select({first});
             extension.CheckMenu(2, L"파일 목록을 Excel로", L"같은 파일 찾기", L"filelisttoexcelmatches");
             if (dispatch) {
@@ -340,7 +409,11 @@ int wmain(int argc, wchar_t** argv) {
                 std::vector<std::wstring> many;
                 for (int index = 0; index < 10000; ++index)
                     many.push_back((fixture.directory / (L"large-selection-" + std::to_wstring(index) + L".txt")).wstring());
+                const auto started = std::chrono::steady_clock::now();
                 extension.Select(many);
+                const auto elapsed = std::chrono::steady_clock::now() - started;
+                std::cout << "Initialized 10,000 selected paths in "
+                          << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() << " ms\n";
                 extension.CheckMenu(2, L"파일 목록을 Excel로", L"선택 파일 중 중복 찾기", L"filelisttoexcelduplicatefiles");
                 TestDispatch(extension, fixture, many, "files", 0, true);
                 TestDispatch(extension, fixture, many, "duplicate-files", 1, true);

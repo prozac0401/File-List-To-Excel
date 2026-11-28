@@ -32,9 +32,11 @@ public sealed class DuplicateDetector
         var timer = Stopwatch.StartNew();
         var errors = new ConcurrentBag<ScanError>();
         var skipped = new ConcurrentBag<ScanError>();
-        var states = entries.Where(entry => !entry.IsDirectory).DistinctBy(entry => entry.AbsolutePath, PathComparer)
+        var identity = new PathIdentity();
+        var scanCache = cache is SqliteHashCache sqlite ? sqlite.ForScan() : cache;
+        var states = entries.Where(entry => !entry.IsDirectory).DistinctBy(entry => identity.Key(entry.AbsolutePath), StringComparer.Ordinal)
             .Select(entry => new Candidate(entry)).ToArray();
-        Candidate? reference = referencePath is null ? null : states.FirstOrDefault(state => PathComparer.Equals(state.Entry.AbsolutePath, referencePath));
+        Candidate? reference = referencePath is null ? null : states.FirstOrDefault(state => identity.Same(state.Entry.AbsolutePath, referencePath));
         if (referencePath is not null && reference is null) throw new ArgumentException("The reference file must be present in the scanned entries.", nameof(referencePath));
         long sizeCandidates = 0, quickCandidates = 0, quickHashes = 0, fullHashes = 0, cacheHits = 0, bytesRead = 0;
         var progressGate = new object();
@@ -80,7 +82,7 @@ public sealed class DuplicateDetector
         {
             try
             {
-                if (cache?.TryGet(state.Key, out var value) == true && value is not null)
+                if (scanCache?.TryGet(state.Key, out var value) == true && value is not null)
                 {
                     state.QuickHash = ValidHash(value.QuickHash) ? value.QuickHash!.ToUpperInvariant() : null;
                     state.FullHash = ValidHash(value.FullSha256) ? value.FullSha256!.ToUpperInvariant() : null;
@@ -90,7 +92,7 @@ public sealed class DuplicateDetector
         }
         void StoreCache(Candidate state)
         {
-            try { cache?.Store(state.Key, new(state.QuickHash, state.FullHash, DateTime.UtcNow)); }
+            try { scanCache?.Store(state.Key, new(state.QuickHash, state.FullHash, DateTime.UtcNow)); }
             catch (Exception ex) when (IsCacheError(ex)) { /* The verified in-memory result remains usable. */ }
         }
         async ValueTask Hash(Candidate state, bool full, CancellationToken token)

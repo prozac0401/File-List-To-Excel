@@ -29,6 +29,13 @@ public:
     STGMEDIUM value{};
     ~Medium() { if (value.tymed != TYMED_NULL) ReleaseStgMedium(&value); }
 };
+class LockedDrop {
+    HGLOBAL storage_;
+public:
+    const BYTE* const bytes;
+    explicit LockedDrop(HGLOBAL storage) : storage_(storage), bytes(static_cast<const BYTE*>(GlobalLock(storage))) {}
+    ~LockedDrop() { if (bytes) GlobalUnlock(storage_); }
+};
 class LocalAllocation {
 public:
     HLOCAL value = nullptr;
@@ -45,6 +52,54 @@ HRESULT LastErrorResult() {
     DWORD error = GetLastError();
     return HRESULT_FROM_WIN32(error ? error : ERROR_GEN_FAILURE);
 }
+
+// CF_HDROP stores a double-NUL-terminated list. Indexed DragQueryFileW
+// repeatedly walks the prefix, which stalls Explorer for large selections.
+HRESULT ReadDropPaths(HGLOBAL storage, std::vector<std::wstring>& selected) {
+    const size_t size = GlobalSize(storage);
+    if (size < sizeof(DROPFILES)) return E_INVALIDARG;
+    LockedDrop locked(storage);
+    if (!locked.bytes) return LastErrorResult();
+    DROPFILES header{};
+    memcpy(&header, locked.bytes, sizeof(header));
+    if (header.pFiles < sizeof(header) || header.pFiles >= size) return E_INVALIDARG;
+
+    const bool wide = header.fWide != FALSE;
+    const size_t width = wide ? sizeof(wchar_t) : 1;
+    constexpr size_t maxPath = 32767;
+    // An ANSI code page can be multibyte, including UTF-8.
+    const size_t maxEncodedLength = wide ? maxPath : maxPath * 4;
+    const BYTE* cursor = locked.bytes + header.pFiles;
+    const BYTE* end = locked.bytes + size;
+    size_t characters = 0;
+    while (static_cast<size_t>(end - cursor) >= width) {
+        const BYTE* start = cursor;
+        size_t length = 0;
+        // Read bytes so a padded or unaligned pFiles offset works for UTF-16.
+        while (static_cast<size_t>(end - cursor) >= width && (cursor[0] || (wide && cursor[1]))) {
+            if (++length > maxEncodedLength) return E_INVALIDARG;
+            cursor += width;
+        }
+        if (static_cast<size_t>(end - cursor) < width) return E_INVALIDARG;
+        if (!length) return selected.empty() ? E_INVALIDARG : S_OK;
+        if (selected.size() >= filelist::MaximumPaths) return E_INVALIDARG;
+
+        const char* ansi = reinterpret_cast<const char*>(start);
+        const int encodedLength = static_cast<int>(length);
+        const int pathLength = wide ? encodedLength : MultiByteToWideChar(CP_ACP, 0, ansi, encodedLength, nullptr, 0);
+        if (pathLength <= 0 || static_cast<size_t>(pathLength) > maxPath) return E_INVALIDARG;
+        // A JSON request needs at least one UTF-8 byte per UTF-16 code unit.
+        characters += static_cast<size_t>(pathLength);
+        if (characters > filelist::MaximumRequestBytes) return E_INVALIDARG;
+        auto& path = selected.emplace_back(static_cast<size_t>(pathLength), L'\0');
+        if (wide) memcpy(path.data(), start, length * width);
+        else if (MultiByteToWideChar(CP_ACP, 0, ansi, encodedLength, path.data(), pathLength) != pathLength)
+            return E_INVALIDARG;
+        cursor += width;
+    }
+    return E_INVALIDARG;
+}
+
 bool IsSafeDirectory(const std::wstring& path) {
     DWORD attributes = GetFileAttributesW(path.c_str());
     return attributes != INVALID_FILE_ATTRIBUTES &&
@@ -235,17 +290,8 @@ public:
                 HRESULT hr = data->GetData(&format, &medium.value);
                 if (FAILED(hr)) return hr;
                 if (medium.value.tymed != TYMED_HGLOBAL || !medium.value.hGlobal) return E_INVALIDARG;
-                HDROP drop = reinterpret_cast<HDROP>(medium.value.hGlobal);
-                UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
-                if (!count || count > filelist::MaximumPaths) return E_INVALIDARG;
-                selected.reserve(count);
-                for (UINT index = 0; index < count; ++index) {
-                    UINT length = DragQueryFileW(drop, index, nullptr, 0);
-                    if (!length || length >= 32768) return E_INVALIDARG;
-                    std::vector<wchar_t> path(static_cast<size_t>(length) + 1);
-                    if (DragQueryFileW(drop, index, path.data(), length + 1) != length) return E_FAIL;
-                    selected.emplace_back(path.data(), length);
-                }
+                hr = ReadDropPaths(medium.value.hGlobal, selected);
+                if (FAILED(hr)) return hr;
                 // Explorer's shell item array answers these from its cached item
                 // attributes, avoiding a filesystem call for every selected file.
                 ComPtr<IShellItemArray> items;
@@ -253,7 +299,7 @@ public:
                     reinterpret_cast<void**>(items.put())))) {
                     // ZIP files can advertise SFGAO_FOLDER as well as
                     // SFGAO_STREAM. They remain files for this product.
-                    for (UINT index = 0; index < count; ++index) {
+                    for (UINT index = 0; index < selected.size(); ++index) {
                         ComPtr<IShellItem> item;
                         SFGAOF attributes = 0;
                         if (FAILED(items.value->GetItemAt(index, item.put())) ||

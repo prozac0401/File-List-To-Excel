@@ -20,7 +20,8 @@ public sealed class DuplicateScanService(IDuplicateHashCache? cache = null)
         var timer = Stopwatch.StartNew();
         var errors = new List<ScanError>();
         var skipped = new List<ScanError>();
-        var files = new Dictionary<string, FileEntry>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        var identity = new PathIdentity();
+        var files = new Dictionary<string, FileEntry>(StringComparer.Ordinal);
         var roots = new List<string>();
         string? referencePath = null;
         foreach (var path in request.Paths)
@@ -29,6 +30,11 @@ public sealed class DuplicateScanService(IDuplicateHashCache? cache = null)
             try
             {
                 var fullPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+                string? parent = Path.GetDirectoryName(fullPath);
+                if (parent is not null && DuplicatePathPolicy.CheckDirectoryChain(parent) is { } parentIssue)
+                {
+                    AddIssue(parentIssue); continue;
+                }
                 var attributes = File.GetAttributes(fullPath);
                 bool directory = (attributes & FileAttributes.Directory) != 0;
                 if (directory != (request.Mode == DuplicateMode.Folders))
@@ -36,9 +42,10 @@ public sealed class DuplicateScanService(IDuplicateHashCache? cache = null)
                     errors.Add(new(fullPath, "InvalidSelection", request.Mode == DuplicateMode.Folders ? "폴더를 선택하세요." : "파일을 선택하세요."));
                     continue;
                 }
-                var checkPath = directory ? fullPath : Path.GetDirectoryName(fullPath)!;
-                var reason = DuplicatePathPolicy.CheckDirectoryChain(checkPath);
-                if (reason is not null) { AddIssue(reason); continue; }
+                if (directory && DuplicatePathPolicy.CheckDirectoryAttributes(fullPath, attributes) is { } reason)
+                {
+                    AddIssue(reason); continue;
+                }
                 if (request.Mode == DuplicateMode.Matches)
                 {
                     referencePath = fullPath;
@@ -62,11 +69,11 @@ public sealed class DuplicateScanService(IDuplicateHashCache? cache = null)
                     skipped.Add(new(entry.AbsolutePath, "InternalCache", "검사 도구의 해시 캐시 파일을 제외했습니다."));
                     continue;
                 }
-                files.TryAdd(entry.AbsolutePath, entry);
+                files.TryAdd(identity.Key(entry.AbsolutePath), entry);
             }
         }
         // A missing/inaccessible reference must not turn a matches request into a folder duplicate scan.
-        if (request.Mode == DuplicateMode.Matches && (referencePath is null || !files.ContainsKey(referencePath)))
+        if (request.Mode == DuplicateMode.Matches && (referencePath is null || !files.ContainsKey(identity.Key(referencePath))))
         {
             if (referencePath is not null && !errors.Any(error => error.Path == referencePath))
                 errors.Add(new(referencePath, "ReferenceUnavailable", "기준 파일을 검사할 수 없습니다."));
@@ -101,17 +108,23 @@ internal static class DuplicatePathPolicy
     {
         try
         {
+            var chain = new Stack<string>();
             for (string? current = path; current is not null; current = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(current)))
-            {
-                var attributes = File.GetAttributes(current);
-                if ((attributes & (FileAttributes.Offline | LocalFileContentPolicy.RecallOnOpen | LocalFileContentPolicy.RecallOnDataAccess)) != 0)
-                    return new(path, "CloudOnly", "건너뜀: Cloud-only 폴더를 열거하지 않습니다.");
-                if ((attributes & FileAttributes.ReparsePoint) != 0)
-                    return new(path, "ReparsePoint", "건너뜀: Junction, Symbolic Link 및 기타 Reparse Point 폴더를 따라가지 않습니다.");
-            }
+                chain.Push(current);
+            while (chain.TryPop(out var directory))
+                if (CheckDirectoryAttributes(path, File.GetAttributes(directory)) is { } issue) return issue;
             return null;
         }
         catch (Exception ex) when (IsFileError(ex)) { return Error(path, ex); }
+    }
+
+    public static ScanError? CheckDirectoryAttributes(string path, FileAttributes attributes)
+    {
+        if ((attributes & (FileAttributes.Offline | LocalFileContentPolicy.RecallOnOpen | LocalFileContentPolicy.RecallOnDataAccess)) != 0)
+            return new(path, "CloudOnly", "건너뜀: Cloud-only 폴더를 열거하지 않습니다.");
+        if ((attributes & FileAttributes.ReparsePoint) != 0)
+            return new(path, "ReparsePoint", "건너뜀: Junction, Symbolic Link 및 기타 Reparse Point 폴더를 따라가지 않습니다.");
+        return null;
     }
 
     public static bool IsFileError(Exception ex) => ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException;

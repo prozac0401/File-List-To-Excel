@@ -18,8 +18,8 @@ struct SelectionFixture
     std::set<long> hiddenRows;
     long lastRow = 101;
     bool missingSourceColumn = false;
-    long formulaRow = 0, duplicateIdRow = 0;
-    unsigned cellReads = 0;
+    long formulaRow = 0, duplicateIdRow = 0, nonTextRow = 0;
+    unsigned cellReads = 0, scalarReads = 0, arrayReads = 0, metadataCalls = 0;
     Ptr<Node> app, workbook, table;
 
     Ptr<Node> Make(std::function<V(const std::wstring &, WORD, DISPPARAMS *)> action)
@@ -40,6 +40,37 @@ struct SelectionFixture
         return text;
     }
     std::map<IDispatch *, std::vector<Rect>> ranges;
+    V CellValue(long row, long column)
+    {
+        ++cellReads;
+        if (row == nonTextRow && column == 2) return V(42L);
+        if (column == 1) return V(L"file" + std::to_wstring(row) + L".txt");
+        if (column == 2) return V(L"C:\\fixture\\file" + std::to_wstring(row) + L".txt");
+        if (column == 3) return V(Id(row == duplicateIdRow ? 2 : row));
+        if (column == 4) return V(L"{\"kind\":\"file\"}");
+        throw std::runtime_error("Unexpected metadata column");
+    }
+    V RangeValues(const Rect &r)
+    {
+        if (r.top == r.bottom)
+        {
+            ++scalarReads;
+            return CellValue(r.top, r.left);
+        }
+        ++arrayReads;
+        SAFEARRAYBOUND bounds[]{{static_cast<ULONG>(r.bottom - r.top + 1), 1}, {1, 1}};
+        V result;
+        result.vt = VT_ARRAY | VT_VARIANT;
+        result.parray = SafeArrayCreate(VT_VARIANT, 2, bounds);
+        if (!result.parray) throw std::bad_alloc();
+        for (long row = r.top; row <= r.bottom; ++row)
+        {
+            auto value = CellValue(row, r.left);
+            long index[]{row - r.top + 1, 1};
+            Check(SafeArrayPutElement(result.parray, index, &value));
+        }
+        return result;
+    }
     Ptr<Node> Range(std::vector<Rect> rectangles)
     {
         auto node = Make([this, rectangles](const std::wstring &name, WORD, DISPPARAMS *args) -> V {
@@ -80,25 +111,46 @@ struct SelectionFixture
                 for (const auto &r : rectangles)
                     for (long row = r.top; row <= r.bottom; ++row)
                         if (!hiddenRows.count(row))
-                            visible.push_back({row, row, r.left, r.right});
+                        {
+                            if (!visible.empty() && visible.back().bottom + 1 == row &&
+                                visible.back().left == r.left && visible.back().right == r.right)
+                                visible.back().bottom = row;
+                            else
+                                visible.push_back({row, row, r.left, r.right});
+                        }
                 if (visible.empty()) throw std::runtime_error("No visible cells");
                 return V(Range(std::move(visible)).get());
             }
             if (name == L"Cells")
-                return V(Make([this](const std::wstring &field, WORD, DISPPARAMS *parameters) -> V {
+                return V(Make([this, origin = rectangles.at(0)](const std::wstring &field, WORD, DISPPARAMS *parameters) -> V {
                     if (field != L"Item") throw std::runtime_error("Expected cell index");
-                    long row = Arg(parameters, 0) + 1, column = Arg(parameters, 1);
-                    return V(Make([this, row, column](const std::wstring &member, WORD, DISPPARAMS *) -> V {
-                        if (member == L"HasFormula") return V(row == formulaRow);
-                        if (member != L"Value2") throw std::runtime_error("Unexpected cell member");
-                        ++cellReads;
-                        if (column == 1) return V((L"file" + std::to_wstring(row) + L".txt"));
-                        if (column == 2) return V((L"C:\\fixture\\file" + std::to_wstring(row) + L".txt"));
-                        if (column == 3) return V(Id(row == duplicateIdRow ? 2 : row));
-                        if (column == 4) return V(L"{\"kind\":\"file\"}");
-                        throw std::runtime_error("Unexpected metadata column");
-                    }).get());
+                    ++metadataCalls;
+                    long row = origin.top + Arg(parameters, 0) - 1, column = origin.left + Arg(parameters, 1) - 1;
+                    return V(Range({{row, row, column, column}}).get());
                 }).get());
+            if (name == L"Resize")
+            {
+                ++metadataCalls;
+                auto r = rectangles.at(0);
+                if (Arg(args, 1) != 1) throw std::runtime_error("Expected one metadata column");
+                r.bottom = r.top + Arg(args, 0) - 1;
+                return V(Range({r}).get());
+            }
+            if (name == L"HasFormula")
+            {
+                ++metadataCalls;
+                const auto &r = rectangles.at(0);
+                if (r.left != 4 || formulaRow < r.top || formulaRow > r.bottom) return V(false);
+                if (r.top == r.bottom) return V(true);
+                V mixed;
+                mixed.vt = VT_NULL;
+                return mixed;
+            }
+            if (name == L"Value2")
+            {
+                ++metadataCalls;
+                return RangeValues(rectangles.at(0));
+            }
             throw std::runtime_error("Unexpected range member");
         });
         ranges[node.get()] = std::move(rectangles);
@@ -188,6 +240,12 @@ inline void SelectionRegression()
     };
     {
         SelectionFixture f;
+        auto payload = capture(f);
+        require(Occurrences(payload, "\"itemId\"") == 1 && f.scalarReads == 4 && f.arrayReads == 0,
+                "One selected row must accept Excel's scalar Value2");
+    }
+    {
+        SelectionFixture f;
         f.selection = {{5, 5, 1, 1}, {2, 3, 1, 1}, {2, 2, 2, 2}};
         auto payload = capture(f);
         require(Occurrences(payload, "\"itemId\"") == 3 && f.cellReads == 12,
@@ -199,6 +257,7 @@ inline void SelectionRegression()
         SelectionFixture f;
         f.selection = {{2, 8, 1, 1}};
         f.hiddenRows = {3, 4, 6, 7};
+        f.formulaRow = 3;
         auto payload = capture(f);
         require(Occurrences(payload, "\"itemId\"") == 3 && payload.find("file3.txt") == std::string::npos && f.cellReads == 12,
                 "Hidden and filtered rows must not be read or dispatched");
@@ -209,6 +268,8 @@ inline void SelectionRegression()
         auto payload = capture(f);
         require(Occurrences(payload, "\"itemId\"") == 100 && f.cellReads == 400,
                 "Whole-sheet selection must intersect the table before enumerating rows");
+        require(f.arrayReads == 4 && f.scalarReads == 0,
+                "A contiguous selection must read one Value2 array per column");
     }
     {
         SelectionFixture f;
@@ -245,9 +306,30 @@ inline void SelectionRegression()
     }
     {
         SelectionFixture f;
+        f.selection = {{2, 5, 1, 1}};
+        f.formulaRow = 4;
+        reject(f, "Formula in source metadata", "Mixed formulas and constants must not dispatch");
+    }
+    {
+        SelectionFixture f;
+        f.selection = {{2, 5, 1, 1}};
+        f.nonTextRow = 4;
+        reject(f, "Expected text", "A non-text array element must not dispatch");
+    }
+    {
+        SelectionFixture f;
         f.selection = {{2, 3, 1, 1}};
         f.duplicateIdRow = 3;
         reject(f, "Invalid or duplicated source record", "Duplicate item identities must not dispatch");
+    }
+    {
+        SelectionFixture f;
+        f.lastRow = 10001;
+        f.selection = {{2, 10001, 1, 1}};
+        auto payload = capture(f);
+        require(Occurrences(payload, "\"itemId\"") == 10000 && f.cellReads == 40000,
+                "Bulk selection must preserve all selected metadata across block boundaries");
+        require(f.metadataCalls <= 640, "Contiguous row capture must bound metadata Automation calls");
     }
     {
         SelectionFixture f;

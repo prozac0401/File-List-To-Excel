@@ -69,6 +69,39 @@ inline std::wstring NewId()
             c = static_cast<wchar_t>(c + 32);
     return value;
 }
+// Read only the selected rows of one registered column, also when columns have been moved.
+inline std::vector<std::wstring> ReadColumn(IDispatch *cells, long row, long column, long count)
+{
+    auto range = Obj(cells, L"Item", {V(row), V(column)});
+    if (count > 1)
+        range = Obj(range.get(), L"Resize", {V(count), V(1L)});
+    auto formula = Call(range.get(), L"HasFormula");
+    // Excel returns Null when constants and formulas occur in the same range.
+    if (formula.vt != VT_BOOL || formula.boolVal != VARIANT_FALSE)
+        throw std::runtime_error("Formula in source metadata");
+    auto values = Call(range.get(), L"Value2");
+    if (count == 1)
+        return {values.Text()};
+    if (values.vt != (VT_ARRAY | VT_VARIANT) || !values.parray || SafeArrayGetDim(values.parray) != 2)
+        throw std::runtime_error("Unexpected Excel range values");
+    long firstRow, lastRow, firstColumn, lastColumn;
+    Check(SafeArrayGetLBound(values.parray, 1, &firstRow));
+    Check(SafeArrayGetUBound(values.parray, 1, &lastRow));
+    Check(SafeArrayGetLBound(values.parray, 2, &firstColumn));
+    Check(SafeArrayGetUBound(values.parray, 2, &lastColumn));
+    if (static_cast<long long>(lastRow) - firstRow + 1 != count || firstColumn != lastColumn)
+        throw std::runtime_error("Unexpected Excel range dimensions");
+    std::vector<std::wstring> result;
+    result.reserve(count);
+    for (long i = 0; i < count; ++i)
+    {
+        long position[]{firstRow + i, firstColumn};
+        V value;
+        Check(SafeArrayGetElement(values.parray, position, &value));
+        result.push_back(value.Text());
+    }
+    return result;
+}
 inline std::string Capture(IDispatch *app, const std::wstring &requestId)
 {
     auto selected = Locate(app);
@@ -142,28 +175,38 @@ inline std::string Capture(IDispatch *app, const std::wstring &requestId)
         ",\"tableName\":" + filelist::JsonString(selected.tableName) + ",\"rows\":[";
     std::set<std::wstring> ids;
     bool comma = false;
-    for (long row : rows)
+    // Bound the temporary strings even when every selected cell is near Excel's length limit.
+    constexpr long rowsPerRead = 256;
+    for (auto next = rows.begin(); next != rows.end();)
     {
-        auto value = [&](long col) {
-            auto cell = Obj(cells.get(), L"Item", {V(row - firstRow + 1), V(col)});
-            if (Call(cell.get(), L"HasFormula").Truth())
-                throw std::runtime_error("Formula in source metadata");
-            return Call(cell.get(), L"Value2").Text();
-        };
-        auto itemId = value(idCol), record = value(sourceCol), path = value(pathCol), name = value(nameCol);
-        if (!IsGuid(itemId) || !ids.insert(itemId).second || record.empty() || record.size() > 32767 ||
-            record.front() != L'{' || record.back() != L'}')
-            throw std::runtime_error("Invalid or duplicated source record");
-        // The helper parses bounded JSON and checks displayed name/path, including unavailable rows.
-        if (comma)
-            payload += ',';
-        comma = true;
-        payload += "{\"itemId\":" + filelist::JsonString(itemId) +
-                   ",\"displayPath\":" + filelist::JsonString(path) +
-                   ",\"displayName\":" + filelist::JsonString(name) +
-                   ",\"sourceRecord\":" + filelist::JsonString(record) + "}";
-        if (payload.size() > filelist::MaximumRequestBytes - 2)
-            throw std::runtime_error("Selection request exceeds 32 MiB");
+        long start = *next++, count = 1;
+        while (next != rows.end() && count < rowsPerRead && *next == start + count)
+        {
+            ++count;
+            ++next;
+        }
+        long offset = start - firstRow + 1;
+        auto itemIds = ReadColumn(cells.get(), offset, idCol, count);
+        auto records = ReadColumn(cells.get(), offset, sourceCol, count);
+        auto paths = ReadColumn(cells.get(), offset, pathCol, count);
+        auto names = ReadColumn(cells.get(), offset, nameCol, count);
+        for (long i = 0; i < count; ++i)
+        {
+            const auto &itemId = itemIds[i], &record = records[i];
+            if (!IsGuid(itemId) || !ids.insert(itemId).second || record.empty() || record.size() > 32767 ||
+                record.front() != L'{' || record.back() != L'}')
+                throw std::runtime_error("Invalid or duplicated source record");
+            // The helper parses bounded JSON and checks displayed name/path, including unavailable rows.
+            if (comma)
+                payload += ',';
+            comma = true;
+            payload += "{\"itemId\":" + filelist::JsonString(itemId) +
+                       ",\"displayPath\":" + filelist::JsonString(paths[i]) +
+                       ",\"displayName\":" + filelist::JsonString(names[i]) +
+                       ",\"sourceRecord\":" + filelist::JsonString(record) + "}";
+            if (payload.size() > filelist::MaximumRequestBytes - 2)
+                throw std::runtime_error("Selection request exceeds 32 MiB");
+        }
     }
     return payload + "]}";
 }

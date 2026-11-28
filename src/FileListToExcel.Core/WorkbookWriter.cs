@@ -38,8 +38,8 @@ public sealed partial class WorkbookWriter
             {
                 var sheets = new List<SheetInfo>();
                 SheetBuilder? sheet = null;
-                bool OwnTemporaryPath(string path) => string.Equals(path, staging, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)
-                    || string.Equals(path, errorSpool, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+                var identity = new PathIdentity();
+                bool OwnTemporaryPath(string path) => identity.Same(path, staging) || identity.Same(path, errorSpool);
                 void LogError(ScanError error)
                 {
                     errorWriter.WriteLine(JsonSerializer.Serialize(error));

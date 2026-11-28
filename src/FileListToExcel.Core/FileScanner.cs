@@ -22,8 +22,9 @@ public sealed class FileScanner
         if (!Enum.IsDefined(request.Mode)) throw new ArgumentOutOfRangeException(nameof(request));
         long count = 0, errors = 0;
         string current = string.Empty;
-        var seen = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
-        var traversed = new HashSet<string>(seen.Comparer);
+        var identity = new PathIdentity();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var traversed = new HashSet<string>(StringComparer.Ordinal);
         foreach (string input in request.Paths)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -42,7 +43,15 @@ public sealed class FileScanner
                 yield return new(Error: pathError);
                 continue;
             }
-            if (!seen.Add(fullPath!)) continue;
+            if (request.SkipAllReparsePoints && Path.GetDirectoryName(fullPath!) is { } parent &&
+                DuplicatePathPolicy.CheckDirectoryChain(parent) is { } issue)
+            {
+                errors++;
+                progress?.Report(new(count, errors, fullPath!));
+                yield return new(Error: issue);
+                continue;
+            }
+            if (!seen.Add(identity.Key(fullPath!))) continue;
             var rootItem = ReadEntry(fullPath!, Path.GetDirectoryName(fullPath!) ?? fullPath!, 1);
             if (rootItem.Error is not null)
             {
@@ -66,7 +75,7 @@ public sealed class FileScanner
                 cancellationToken.ThrowIfCancellationRequested();
                 current = directory.Path;
                 progress?.Report(new(count, errors, current));
-                if (request.SkipAllReparsePoints && !traversed.Add(directory.Path)) continue;
+                if (request.SkipAllReparsePoints && !traversed.Add(identity.Key(directory.Path))) continue;
                 // Check again immediately before traversal in case a directory was replaced during scanning.
                 var traversalError = request.SkipAllReparsePoints
                     ? DuplicatePathPolicy.CheckDirectoryChain(directory.Path)
@@ -155,6 +164,15 @@ public sealed class FileScanner
             return nameSurrogate ? new(path, "LinkNotTraversed", "Directory symbolic links and junctions are listed but are not traversed, to avoid cycles and leaving the selected tree.") : null;
         }
         catch (Exception ex) when (IsPathError(ex) || ex is Win32Exception) { return Error(path, ex); }
+    }
+
+    internal static string? StoredName(string path)
+    {
+        if (Path.GetFileName(path).IndexOfAny(['?', '*']) >= 0) return null;
+        IntPtr handle = FindFirstFile(PathIdentity.NativePath(path), out var data);
+        if (handle == new IntPtr(-1)) return null;
+        try { return data.FileName; }
+        finally { FindClose(handle); }
     }
 
     private static bool IsPathError(Exception ex) => ex is IOException or UnauthorizedAccessException or

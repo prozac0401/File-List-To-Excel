@@ -22,6 +22,7 @@ public sealed partial class WorkbookWriter
         long rowCount = 0;
         int resultSheets = 0;
         var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var identity = new PathIdentity();
         try
         {
             using (var output = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None))
@@ -52,7 +53,7 @@ public sealed partial class WorkbookWriter
                     foreach (var file in group.Files.OrderBy(file => file.Entry.RelativePath, comparer).ThenBy(file => file.Entry.AbsolutePath, comparer))
                     {
                         cancellationToken.ThrowIfCancellationRequested();
-                        if (matches && comparer.Equals(file.Entry.AbsolutePath, result.ReferenceFile?.Entry.AbsolutePath)) continue;
+                        if (matches && result.ReferenceFile is { } reference && identity.Same(file.Entry.AbsolutePath, reference.Entry.AbsolutePath)) continue;
                         if (sheet.Rows == RowsPerSheet) { sheet.Dispose(); sheet = NextResultSheet(); }
                         var link = FileLink(file.Entry.AbsolutePath);
                         if (link is null) errors.Add(new(file.Entry.AbsolutePath, "HyperlinkUnavailable", "전체경로는 보존했지만 Excel 하이퍼링크로 표현할 수 없습니다."));

@@ -14,7 +14,8 @@ public sealed class CopyPlanner
         var files = new List<PlannedCopyFile>();
         var outcomes = new List<CopyOutcome>();
         var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var identity = new PathIdentity();
+        var paths = new HashSet<string>(StringComparer.Ordinal);
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         // A duplicated identity means a damaged table, not a duplicated path selection.
         foreach (var row in rows)
@@ -39,12 +40,12 @@ public sealed class CopyPlanner
                 if (!string.Equals(row.DisplayPath, source.AbsolutePath, StringComparison.Ordinal))
                     throw new CollectSafetyException("PathMismatch", "전체경로와 원본 정보가 다릅니다. 새 목록을 만드세요.");
                 string path = CollectPathPolicy.Validate(source.AbsolutePath);
-                if (!paths.Add(path))
+                using var file = CopyNative.OpenSource(path);
+                if (!paths.Add(identity.Key(path)))
                 {
                     outcomes.Add(new(index, row.ItemId, path, null, CopyStatus.Duplicate, "DuplicatePath", "같은 원본 경로를 한 번만 복사합니다."));
                     continue;
                 }
-                using var file = CopyNative.OpenSource(path);
                 var stamp = file.ReadStamp();
                 VerifyGeneratedStamp(source, stamp);
                 string name = AllocateName(Path.GetFileName(path), names);

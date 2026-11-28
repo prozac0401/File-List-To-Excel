@@ -5,7 +5,7 @@ namespace FileListToExcel.Core;
 /// <summary>Optional persistent SHA-256 cache. All database work is serialized; any failure falls back to reading source contents.</summary>
 public sealed class SqliteHashCache : IDuplicateHashCache, IDisposable
 {
-    private const int SchemaVersion = 1;
+    private const int SchemaVersion = 2;
     private readonly object gate = new();
     private SqliteConnection? connection;
     private bool disposed;
@@ -42,14 +42,30 @@ public sealed class SqliteHashCache : IDuplicateHashCache, IDisposable
         {
             string fullPath = Path.GetFullPath(path);
             var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-            return fullPath.Equals(DatabasePath, comparison) ||
-                new[] { "-wal", "-shm", "-journal" }.Any(suffix => fullPath.Equals(DatabasePath + suffix, comparison)) ||
-                fullPath.StartsWith(DatabasePath + ".corrupt-", comparison);
+            if (!fullPath.StartsWith(DatabasePath, comparison)) return false;
+            string suffix = fullPath[DatabasePath.Length..];
+            bool recovery = suffix.StartsWith(".corrupt-", comparison);
+            if (!recovery && suffix.Length != 0 && !new[] { "-wal", "-shm", "-journal" }.Contains(suffix, StringComparer.OrdinalIgnoreCase)) return false;
+            string expected = DatabasePath + (recovery ? ".corrupt-" : suffix.ToLowerInvariant());
+            return new PathIdentity().Same(fullPath[..expected.Length], expected);
         }
         catch (Exception ex) when (IsCacheFailure(ex)) { return false; }
     }
 
-    public bool TryGet(HashCacheKey key, out HashCacheValue? value)
+    // A directory can be replaced or change case mode between scans, even on an open cache.
+    // Share probes within one scan only. Standalone cache calls always observe current rules.
+    internal IDuplicateHashCache ForScan() => new ScanCache(this);
+
+    private sealed class ScanCache(SqliteHashCache cache) : IDuplicateHashCache
+    {
+        private readonly PathIdentity identity = new();
+        public bool TryGet(HashCacheKey key, out HashCacheValue? value) => cache.TryGet(key, identity, out value);
+        public void Store(HashCacheKey key, HashCacheValue value) => cache.Store(key, value, identity);
+    }
+
+    public bool TryGet(HashCacheKey key, out HashCacheValue? value) => TryGet(key, new PathIdentity(), out value);
+
+    private bool TryGet(HashCacheKey key, PathIdentity identity, out HashCacheValue? value)
     {
         ArgumentNullException.ThrowIfNull(key);
         lock (gate)
@@ -60,7 +76,7 @@ public sealed class SqliteHashCache : IDuplicateHashCache, IDisposable
             {
                 using var command = connection.CreateCommand();
                 command.CommandText = "SELECT quick_hash, full_sha256, last_checked_utc_ticks FROM hashes WHERE absolute_path=$path AND hash_algorithm=$algorithm AND size_bytes=$size AND modified_utc_ticks=$modified";
-                AddKey(command, key);
+                AddKey(command, key, identity);
                 using var reader = command.ExecuteReader();
                 if (!reader.Read()) return false;
                 string? quick = ReadHash(reader, 0), full = ReadHash(reader, 1);
@@ -74,7 +90,9 @@ public sealed class SqliteHashCache : IDuplicateHashCache, IDisposable
         }
     }
 
-    public void Store(HashCacheKey key, HashCacheValue value)
+    public void Store(HashCacheKey key, HashCacheValue value) => Store(key, value, new PathIdentity());
+
+    private void Store(HashCacheKey key, HashCacheValue value, PathIdentity identity)
     {
         ArgumentNullException.ThrowIfNull(key);
         ArgumentNullException.ThrowIfNull(value);
@@ -97,7 +115,7 @@ public sealed class SqliteHashCache : IDuplicateHashCache, IDisposable
                       modified_utc_ticks=excluded.modified_utc_ticks,
                       last_checked_utc_ticks=excluded.last_checked_utc_ticks
                     """;
-                AddKey(command, key);
+                AddKey(command, key, identity);
                 command.Parameters.AddWithValue("$quick", (object?)quick ?? DBNull.Value);
                 command.Parameters.AddWithValue("$full", (object?)full ?? DBNull.Value);
                 command.Parameters.AddWithValue("$checked", value.CheckedAtUtc.ToUniversalTime().Ticks);
@@ -137,17 +155,30 @@ public sealed class SqliteHashCache : IDuplicateHashCache, IDisposable
                 full_sha256 TEXT,
                 last_checked_utc_ticks INTEGER NOT NULL,
                 PRIMARY KEY(absolute_path, hash_algorithm));
-            PRAGMA user_version=1;
             """;
         command.ExecuteNonQuery();
         command.CommandText = "SELECT absolute_path,hash_algorithm,size_bytes,modified_utc_ticks,quick_hash,full_sha256,last_checked_utc_ticks FROM hashes LIMIT 0";
         using (command.ExecuteReader()) { }
         command.CommandText = "PRAGMA table_info(hashes)";
-        using var schema = command.ExecuteReader();
         var keys = new Dictionary<string, int>();
-        while (schema.Read()) keys[schema.GetString(1)] = schema.GetInt32(5);
+        using (var schema = command.ExecuteReader())
+            while (schema.Read()) keys[schema.GetString(1)] = schema.GetInt32(5);
         if (keys.Count != 7 || keys.GetValueOrDefault("absolute_path") != 1 || keys.GetValueOrDefault("hash_algorithm") != 2)
             throw new InvalidDataException("The hash cache schema is invalid.");
+        if (version < SchemaVersion)
+        {
+            // V1 folded every Windows path to uppercase. Its rows have lost their original spelling.
+            // Rebuild the derived hashes on first use instead of guessing which file owned a row.
+            using var migration = opened.BeginTransaction();
+            command.Transaction = migration;
+            command.CommandText = "PRAGMA user_version";
+            if (Convert.ToInt32(command.ExecuteScalar(), System.Globalization.CultureInfo.InvariantCulture) < SchemaVersion)
+            {
+                command.CommandText = "DELETE FROM hashes; PRAGMA user_version=2";
+                command.ExecuteNonQuery();
+            }
+            migration.Commit();
+        }
     }
 
     private void EnsureSafeCachePath()
@@ -176,12 +207,11 @@ public sealed class SqliteHashCache : IDuplicateHashCache, IDisposable
         }
     }
 
-    private static void AddKey(SqliteCommand command, HashCacheKey key)
+    private static void AddKey(SqliteCommand command, HashCacheKey key, PathIdentity identity)
     {
-        string path = Path.GetFullPath(key.AbsolutePath);
-        if (OperatingSystem.IsWindows()) path = path.ToUpperInvariant();
-        command.Parameters.AddWithValue("$path", path);
-        command.Parameters.AddWithValue("$algorithm", key.Algorithm);
+        command.Parameters.AddWithValue("$path", identity.Key(key.AbsolutePath));
+        // An already-running older helper can still write V1 rows after migration.
+        command.Parameters.AddWithValue("$algorithm", key.Algorithm + "/path-v2");
         command.Parameters.AddWithValue("$size", key.SizeBytes);
         command.Parameters.AddWithValue("$modified", key.ModifiedUtcTicks);
     }

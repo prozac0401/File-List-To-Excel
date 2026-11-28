@@ -84,10 +84,13 @@ internal static class CopyNative
         var stamp = ReadStamp(handle);
         CheckAttributes(path, stamp.Attributes, directory);
         string actual = FinalPath(handle);
-        if (!string.Equals(Path.TrimEndingDirectorySeparator(actual), Path.TrimEndingDirectorySeparator(path), StringComparison.OrdinalIgnoreCase))
+        if (!SameResolvedPath(Path.TrimEndingDirectorySeparator(actual), Path.TrimEndingDirectorySeparator(path)))
             throw new CollectSafetyException("PathChanged", $"열린 파일/폴더의 실제 경로가 요청 경로와 다릅니다. 요청: {path}, 실제: {actual}");
         return stamp;
     }
+
+    private static bool SameResolvedPath(string actual, string requested) =>
+        actual == requested || new PathIdentity().Same(actual, requested);
 
     private static string FinalPath(SafeFileHandle handle)
     {
@@ -108,7 +111,8 @@ internal static class CopyNative
         using var handle = Open(path, ReadAttributes, true);
         CheckAttributes(path, ReadStamp(handle).Attributes, true);
         string actual = FinalPath(handle);
-        if (!actual.StartsWith(Path.TrimEndingDirectorySeparator(localRoot) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+        string root = Path.TrimEndingDirectorySeparator(localRoot);
+        if (actual.Length <= root.Length || actual[root.Length] != Path.DirectorySeparatorChar || !SameResolvedPath(actual[..root.Length], root))
             throw new CollectSafetyException("ReportOutsideLocalAppData", "내부 보고서 폴더가 LocalAppData 외부로 연결되어 있습니다.");
         using var physical = LockDirectoryChain(actual);
         if (!ReadStamp(handle).SameIdentity(ReadStamp(physical.Leaf)))
