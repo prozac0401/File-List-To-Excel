@@ -1,6 +1,7 @@
 using Microsoft.Win32;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 
 namespace FileListToExcel.App;
 
@@ -28,9 +29,35 @@ internal static class WorkbookLauncher
         {
             using var process = Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
         }
-        catch (Win32Exception)
+        catch (Exception ex) when (ex is Win32Exception or IOException or UnauthorizedAccessException or System.Security.SecurityException)
         {
-            MessageBox.Show($"Excel 파일이 생성되었습니다.\n연결된 앱을 찾지 못했습니다. Excel 또는 .xlsx 호환 앱에서 아래 파일을 열어 주세요.\n\n{path}", Program.ProductName, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            using var recovery = new WorkbookRecoveryDialog(path, Clipboard.SetText, RevealInExplorerAsync);
+            recovery.ShowDialog();
         }
     }
+
+    private static Task<bool> RevealInExplorerAsync(string path) => Task.Run(() =>
+    {
+        if (!File.Exists(path) || CoInitializeEx(0, 0) < 0) return false;
+        try
+        {
+            if (SHParseDisplayName(path, 0, out var item, 0, 0) < 0) return false;
+            // With a count of zero, the absolute item PIDL selects the file in its parent folder.
+            try { return SHOpenFolderAndSelectItems(item, 0, 0, 0) >= 0; }
+            finally { Marshal.FreeCoTaskMem(item); }
+        }
+        finally { CoUninitialize(); }
+    });
+
+    [DllImport("ole32.dll")]
+    private static extern int CoInitializeEx(nint reserved, uint flags);
+
+    [DllImport("ole32.dll")]
+    private static extern void CoUninitialize();
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int SHParseDisplayName(string path, nint bindContext, out nint item, uint attributes, nint resultAttributes);
+
+    [DllImport("shell32.dll", ExactSpelling = true)]
+    private static extern int SHOpenFolderAndSelectItems(nint item, uint count, nint selection, uint flags);
 }

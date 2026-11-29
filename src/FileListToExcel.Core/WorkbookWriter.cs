@@ -171,7 +171,7 @@ public sealed partial class WorkbookWriter
             TextCell(writer, Cell(0, row), entry.Name, link is null ? 0 : 3);
             TextCell(writer, Cell(1, row), entry.IsDirectory ? "폴더" : entry.Extension);
             if (entry.SizeBytes is { } size) NumberCell(writer, Cell(2, row), size, 1);
-            TextCell(writer, Cell(3, row), entry.SizeBytes is { } bytes ? HumanSize(bytes) : string.Empty);
+            TextCell(writer, Cell(3, row), entry.SizeBytes is { } bytes ? FileSizeFormatter.Format(bytes) : string.Empty);
             DateCell(writer, Cell(4, row), entry.ModifiedAt);
             DateCell(writer, Cell(5, row), entry.CreatedAt);
             TextCell(writer, Cell(6, row), entry.ParentName);
@@ -374,13 +374,6 @@ public sealed partial class WorkbookWriter
             if (date < new DateTime(1900, 3, 1)) serial--;
             NumberCell(writer, cell, serial, 2);
         }
-    }
-    private static string HumanSize(long bytes)
-    {
-        string[] units = ["B", "KB", "MB", "GB", "TB", "PB", "EB"];
-        double size = bytes; int unit = 0;
-        while (size >= 1024 && unit < units.Length - 1) { size /= 1024; unit++; }
-        return $"{size.ToString(unit == 0 ? "0" : "0.##", CultureInfo.InvariantCulture)} {units[unit]}";
     }
     private static string? FileLink(string path)
     {

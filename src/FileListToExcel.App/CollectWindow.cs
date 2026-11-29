@@ -43,29 +43,36 @@ internal sealed class CollectWindow : Form
         {
             var plan = await Task.Run(() => new CopyPlanner().BuildPlan(request.Rows, cancellation.Token));
             CopyResult result;
+            string? cancellationMessage = null;
             if (cancellation.IsCancellationRequested)
+            {
+                cancellationMessage = "파일 확인 단계에서 취소했습니다.";
                 result = await new CopyService().RecordCancelledAsync(plan);
+            }
             else if (plan.EligibleFiles.Count == 0)
                 result = await new CopyService().RecordPlanAsync(plan);
             else
             {
-                status.Text = $"복사 가능 {plan.EligibleFiles.Count:N0}개 · 예상 {plan.TotalBytes:N0} bytes\n제외 {plan.ExcludedCount:N0}개 · 같은 원본 중복 {plan.DuplicateCount:N0}개";
+                status.Text = $"복사 가능 {plan.EligibleFiles.Count:N0}개 · 예상 {FileSizeFormatter.Format(plan.TotalBytes)}\n제외 {plan.ExcludedCount:N0}개 · 같은 원본 중복 {plan.DuplicateCount:N0}개";
                 var destination = CollectFolderPicker.Pick(plan, Handle);
                 if (destination is null)
+                {
+                    cancellationMessage = "목적 폴더 선택을 취소했습니다.";
                     result = await new CopyService().RecordCancelledAsync(plan);
+                }
                 else
                 {
                     var progress = new Progress<CopyProgress>(value =>
                     {
-                        if (cancellation.IsCancellationRequested) return;
-                        status.Text = $"{value.FileName}\n\n완료 {value.CompletedCount:N0}/{value.TotalCount:N0}개\n전송 {value.TransferredBytes:N0}/{value.TotalBytes:N0} bytes";
+                        if (complete || cancellation.IsCancellationRequested) return;
+                        status.Text = $"{value.FileName}\n\n처리 {value.CompletedCount:N0}/{value.TotalCount:N0}개\n전송 {FileSizeFormatter.Format(value.TransferredBytes)} · 예상 {FileSizeFormatter.Format(value.TotalBytes)}";
                         progressBar.Style = ProgressBarStyle.Continuous;
                         progressBar.Value = value.TotalBytes <= 0 ? 0 : (int)Math.Clamp((double)value.TransferredBytes / value.TotalBytes * 100, 0, 100);
                     });
                     result = await new CopyService().CopyAsync(plan, destination, progress, cancellation.Token);
                 }
             }
-            ShowResult(result, plan.SelectedCount);
+            ShowResult(result, plan.SelectedCount, cancellationMessage);
         }
         catch (Exception error)
         {
@@ -76,16 +83,22 @@ internal sealed class CollectWindow : Form
         }
     }
 
-    private void ShowResult(CopyResult result, int selected)
+    private void ShowResult(CopyResult result, int selected, string? cancellationMessage)
     {
         complete = true;
         ExitCode = result.Cancelled ? 2 : result.FailedCount > 0 ? 1 : 0;
-        progressBar.Style = ProgressBarStyle.Continuous;
-        progressBar.Value = 100;
-        status.Text = $"{selected:N0}개 선택 · {result.CopiedCount:N0}개 복사 완료\n제외 {result.ExcludedCount:N0}개 · 실패 {result.FailedCount:N0}개" +
-            (result.Cancelled ? "\n취소됨: 완료된 복사본은 유지했습니다." : "") +
+        int duplicates = result.Outcomes.Count(row => row.Status == CopyStatus.Duplicate);
+        int excluded = result.Outcomes.Count(row => row.Status == CopyStatus.Excluded);
+        if (result.Cancelled && cancellationMessage is null)
+        {
+            cancellationMessage = "복사를 취소했습니다.";
+            if (result.CancelledCount == 0) cancellationMessage = "취소를 요청했을 때 모든 항목의 처리가 끝났습니다.";
+            else if (result.CopiedCount > 0) cancellationMessage = "취소하기 전에 완료된 복사본은 모은 폴더에 있습니다.";
+        }
+        status.Text = $"{selected:N0}개 선택 · {result.CopiedCount:N0}개 복사 완료\n제외 {excluded:N0}개 · 중복 선택 {duplicates:N0}개 · 실패 {result.FailedCount:N0}개 · 취소 {result.CancelledCount:N0}개" +
+            (cancellationMessage is null ? "" : "\n" + cancellationMessage) +
             (string.IsNullOrEmpty(result.OutputDirectory) ? "" : $"\n\n{result.OutputDirectory}") +
-            (result.ReportError is null ? "" : $"\n내부 결과 기록 실패: {result.ReportError}");
+            (result.ReportError is null ? "" : $"\n{result.ReportError}");
         ShowClose();
         if (!string.IsNullOrEmpty(result.OutputDirectory))
             AddAction("모은 폴더 열기", () => Process.Start(new ProcessStartInfo("explorer.exe") { UseShellExecute = true, ArgumentList = { result.OutputDirectory } }));
@@ -95,28 +108,42 @@ internal sealed class CollectWindow : Form
 
     private void ShowReport(CopyResult result)
     {
-        using var report = new Form { Text = "작업 결과 · 내부용 원본 경로 포함", Width = 1000, Height = 500, StartPosition = FormStartPosition.CenterParent };
-        report.Controls.Add(CreateReportGrid(result));
+        using var report = CreateReportForm(result);
         report.ShowDialog(this);
     }
 
-    internal static DataGridView CreateReportGrid(CopyResult result)
+    internal static Form CreateReportForm(CopyResult result)
     {
-        var grid = new DataGridView { Dock = DockStyle.Fill, ReadOnly = true, AllowUserToAddRows = false, AllowUserToDeleteRows = false, AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.DisplayedCells, DataSource = result.Outcomes.ToList() };
-        grid.DataBindingComplete += (_, _) =>
+        var report = new Form { Text = "작업 결과 · 내부용 원본 경로 포함", Width = 1000, Height = 500, StartPosition = FormStartPosition.CenterParent };
+        var grid = new DataGridView { Dock = DockStyle.Fill, ReadOnly = true, AllowUserToAddRows = false, AllowUserToDeleteRows = false,
+            AutoGenerateColumns = false, AccessibleName = "파일별 복사 결과", TabIndex = 1 };
+        void AddColumn(string property, string header, int width, string? name = null) =>
+            grid.Columns.Add(new DataGridViewTextBoxColumn { Name = name ?? property, DataPropertyName = property, HeaderText = header, Width = width });
+        AddColumn(nameof(CopyOutcome.RowIndex), "선택 순번", 85);
+        AddColumn(nameof(CopyOutcome.Status), "결과", 85);
+        AddColumn(nameof(CopyOutcome.SourcePath), "파일 이름", 180, "FileName");
+        AddColumn(nameof(CopyOutcome.Message), "내용", 300);
+        AddColumn(nameof(CopyOutcome.SourcePath), "원본 경로", 240);
+        AddColumn(nameof(CopyOutcome.DestinationPath), "복사 경로", 240);
+        AddColumn(nameof(CopyOutcome.Code), "코드", 140);
+        AddColumn(nameof(CopyOutcome.ItemId), "항목 ID", 250);
+        var all = result.Outcomes.ToList();
+        var notCopied = all.Where(row => row.Status != CopyStatus.Copied).ToList();
+        report.Controls.Add(grid);
+        bool filterAvailable = notCopied.Count > 0 && notCopied.Count < all.Count;
+        grid.DataSource = filterAvailable ? notCopied : all;
+        if (filterAvailable)
         {
-            foreach (DataGridViewColumn column in grid.Columns)
-                column.HeaderText = column.DataPropertyName switch
-                {
-                    nameof(CopyOutcome.RowIndex) => "선택 순번", nameof(CopyOutcome.ItemId) => "항목 ID",
-                    nameof(CopyOutcome.SourcePath) => "원본 경로", nameof(CopyOutcome.DestinationPath) => "복사 경로",
-                    nameof(CopyOutcome.Status) => "결과", nameof(CopyOutcome.Code) => "코드",
-                    nameof(CopyOutcome.Message) => "내용", _ => column.HeaderText
-                };
-        };
+            var filter = new CheckBox { Text = $"복사되지 않은 항목만 표시 ({notCopied.Count:N0}개)", Checked = true,
+                Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(8), TabIndex = 0 };
+            filter.CheckedChanged += (_, _) => grid.DataSource = filter.Checked ? notCopied : all;
+            report.Controls.Add(filter);
+        }
         grid.CellFormatting += (_, e) =>
         {
-            if (e.ColumnIndex >= 0 && grid.Columns[e.ColumnIndex].DataPropertyName == nameof(CopyOutcome.RowIndex) && e.Value is int index)
+            if (e.ColumnIndex >= 0 && grid.Columns[e.ColumnIndex].Name == "FileName" && e.Value is string path)
+            { e.Value = Path.GetFileName(path); e.FormattingApplied = true; }
+            else if (e.ColumnIndex >= 0 && grid.Columns[e.ColumnIndex].DataPropertyName == nameof(CopyOutcome.RowIndex) && e.Value is int index)
             { e.Value = (index + 1).ToString(System.Globalization.CultureInfo.CurrentCulture); e.FormattingApplied = true; }
             else if (e.Value is CopyStatus outcome)
             {
@@ -125,10 +152,11 @@ internal sealed class CollectWindow : Form
                 e.FormattingApplied = true;
             }
         };
-        return grid;
+        return report;
     }
     private void ShowClose()
     {
+        progressBar.Visible = false;
         actions.Controls.Clear();
         AddAction("닫기", Close);
     }

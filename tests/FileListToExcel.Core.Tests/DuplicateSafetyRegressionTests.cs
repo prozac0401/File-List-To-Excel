@@ -77,9 +77,9 @@ public sealed class DuplicateSafetyRegressionTests : IDisposable
         var cache = new MemoryCache(cachedPath);
         string hash = Convert.ToHexString(SHA256.HashData(contents));
         cache.Values[Key(entries[0])] = new(hash, hash, DateTime.UtcNow);
-        var hasher = new MutatingHasher(trigger, () =>
+        var hasher = new MutatingHasher(trigger, async () =>
         {
-            Assert.True(Volatile.Read(ref cache.CompletedCachedStep));
+            await cache.CompletedCachedStep.Task.WaitAsync(TimeSpan.FromSeconds(10));
             File.WriteAllBytes(cachedPath, [8, 8, 8, 8, 8]);
         });
         var result = await new DuplicateDetector(cache, hasher).DetectAsync(entries);
@@ -96,7 +96,7 @@ public sealed class DuplicateSafetyRegressionTests : IDisposable
         string changed = FileAt("empty-changed", []), empty = FileAt("empty-stable", []);
         string trigger = FileAt("trigger", [1, 2]), copy = FileAt("copy", [1, 2]);
         var entries = Entries(changed, empty, trigger, copy);
-        var result = await new DuplicateDetector(hasher: new MutatingHasher(trigger, () => File.WriteAllBytes(changed, [3])))
+        var result = await new DuplicateDetector(hasher: new MutatingHasher(trigger, () => File.WriteAllBytesAsync(changed, [3])))
             .DetectAsync(entries);
         var group = Assert.Single(result.Groups);
         Assert.Equal(2, group.SizeBytes);
@@ -154,23 +154,23 @@ public sealed class DuplicateSafetyRegressionTests : IDisposable
     private sealed class MemoryCache(string observedPath) : IDuplicateHashCache
     {
         public ConcurrentDictionary<HashCacheKey, HashCacheValue> Values { get; } = new();
-        public bool CompletedCachedStep;
+        public TaskCompletionSource CompletedCachedStep { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public bool TryGet(HashCacheKey key, out HashCacheValue? value) => Values.TryGetValue(key, out value);
         public void Store(HashCacheKey key, HashCacheValue value)
         {
             Values[key] = value;
-            if (key.AbsolutePath == observedPath) Volatile.Write(ref CompletedCachedStep, true);
+            if (key.AbsolutePath == observedPath) CompletedCachedStep.TrySetResult();
         }
     }
-    private sealed class MutatingHasher(string trigger, Action change) : IFileContentHasher
+    private sealed class MutatingHasher(string trigger, Func<Task> change) : IFileContentHasher
     {
         private readonly FileContentHasher inner = new();
         private int changed;
         public Task<ContentHash> QuickAsync(string path, long size, CancellationToken token) => inner.QuickAsync(path, size, token);
-        public Task<ContentHash> FullAsync(string path, CancellationToken token)
+        public async Task<ContentHash> FullAsync(string path, CancellationToken token)
         {
-            if (path == trigger && Interlocked.Exchange(ref changed, 1) == 0) change();
-            return inner.FullAsync(path, token);
+            if (path == trigger && Interlocked.Exchange(ref changed, 1) == 0) await change();
+            return await inner.FullAsync(path, token);
         }
     }
     private sealed class CallbackProgress(Action<DuplicateProgress> callback) : IProgress<DuplicateProgress>

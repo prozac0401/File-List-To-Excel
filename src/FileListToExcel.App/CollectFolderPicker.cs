@@ -15,7 +15,7 @@ internal static class CollectFolderPicker
             dialog.SetTitle("선택한 파일 복사 · 목적 폴더");
             dialog.SetOkButtonLabel("여기에 복사");
             var customize = (IFileDialogCustomize)dialog;
-            customize.AddText(99, $"선택 {plan.SelectedCount:N0}행 · 복사 가능 {plan.EligibleFiles.Count:N0}개 · 예상 {plan.TotalBytes:N0} bytes · 제외 {plan.ExcludedCount:N0}개 · 중복 {plan.DuplicateCount:N0}개");
+            customize.AddText(99, $"선택 {plan.SelectedCount:N0}행 · 복사 가능 {plan.EligibleFiles.Count:N0}개 ({FileSizeFormatter.Format(plan.TotalBytes)}) · 제외 {plan.ExcludedCount:N0}개 · 중복 {plan.DuplicateCount:N0}개");
             customize.AddText(100, "선택한 폴더 아래 새 '모은파일_날짜_시간_식별자' 폴더에 복사합니다.");
             customize.AddText(101, "원본은 변경하지 않습니다. 내부 원본 경로 보고서는 이 폴더에 넣지 않습니다.");
             int hr = dialog.Show(owner);

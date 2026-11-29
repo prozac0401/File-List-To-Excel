@@ -32,7 +32,7 @@ public sealed partial class WorkbookWriter
                 IReadOnlyList<(string Label, string Value)>? metadata = matches ?
                 [
                     ("기준 파일", result.ReferenceFile?.Entry.AbsolutePath ?? "검사할 수 없음 — Errors/Skipped 확인"),
-                    ("크기", result.ReferenceFile?.Entry.SizeBytes is { } size ? HumanSize(size) : "알 수 없음"),
+                    ("크기", result.ReferenceFile?.Entry.SizeBytes is { } size ? FileSizeFormatter.Format(size) : "알 수 없음"),
                     ("SHA-256", result.ReferenceFile?.FullSha256 ?? "미계산 (비교 후보 없음 또는 검사 불가)")
                 ] : null;
                 SheetBuilder NextResultSheet()
@@ -63,6 +63,7 @@ public sealed partial class WorkbookWriter
                         sheet.WriteDuplicate(group, file, link, matches, itemId, sourceRecord);
                         rowCount++;
                     }
+                    if (rowCount == 0) sheet.WriteEmptyDuplicateNotice(result, matches);
                 }
                 finally { sheet?.Dispose(); }
 
@@ -74,7 +75,7 @@ public sealed partial class WorkbookWriter
                     summary.WriteValues(["중복 그룹", result.Groups.Count]);
                     summary.WriteValues([matches ? "발견한 동일 파일" : "중복 그룹 내 파일수", matches ? rowCount : result.DuplicateFileCount]);
                     summary.WriteValues(["예상 중복 용량 (byte)", result.RecoverableBytes]);
-                    summary.WriteValues(["예상 중복 용량", HumanSize(result.RecoverableBytes)]);
+                    summary.WriteValues(["예상 중복 용량", FileSizeFormatter.Format(result.RecoverableBytes)]);
                     summary.WriteValues(["용량 설명", "각 그룹에서 한 파일을 남긴다고 가정한 이론적 값입니다. 삭제 권고가 아닙니다."]);
                     summary.WriteValues(["건너뛴 항목", result.Skipped.Count]);
                     summary.WriteValues(["오류", errors.Count]);
@@ -130,13 +131,46 @@ public sealed partial class WorkbookWriter
 
     private sealed partial class SheetBuilder
     {
+        public void WriteEmptyDuplicateNotice(DuplicateResult result, bool matches)
+        {
+            // Leave the table's reserved empty data row and one spacer intact. Notices must never
+            // become filterable file rows or appear in the Excel add-in's copy selection.
+            int row = headerRow + 3;
+            string? reference = result.ReferenceFile?.Entry.AbsolutePath;
+            bool incomplete = result.Errors.Count != 0 || result.Skipped.Count != 0;
+            bool referenceUnavailable = matches && (reference is null ||
+                result.Errors.Any(issue => issue.Path == reference) || result.Skipped.Any(issue => issue.Path == reference));
+
+            string message = (matches, referenceUnavailable, incomplete) switch
+            {
+                (true, true, _) => "기준 파일을 검사할 수 없어 같은 파일이 있는지 확인하지 못했습니다.",
+                (true, false, true) => "일부 항목을 검사하지 못했습니다. 확인된 범위에서는 기준 파일과 내용이 같은 다른 파일이 없습니다.",
+                (true, false, false) => "기준 파일과 내용이 같은 다른 파일이 없습니다.",
+                (false, _, true) => "일부 항목을 검사하지 못했습니다. 확인된 범위에서는 내용이 같은 파일이 없습니다.",
+                _ when result.Stats.ScannedFiles == 0 => "검사할 파일이 없습니다.",
+                _ => "내용이 같은 파일이 없습니다."
+            };
+            WriteLine(message);
+            if (result.Errors.Count > 0) WriteLine($"오류 {result.Errors.Count:N0}건 · Errors 시트에서 확인하세요.");
+            if (result.Skipped.Count > 0) WriteLine($"건너뛴 항목 {result.Skipped.Count:N0}건 · Skipped 시트에서 확인하세요.");
+
+            void WriteLine(string text)
+            {
+                writer.WriteStartElement("row", Main);
+                writer.WriteAttributeString("r", row.ToString(CultureInfo.InvariantCulture));
+                TextCell(writer, Cell(0, row), text);
+                writer.WriteEndElement();
+                row++;
+            }
+        }
+
         public void WriteDuplicate(DuplicateGroup group, DuplicateFile file, string? link, bool matches, string itemId, string sourceRecord)
         {
             var entry = file.Entry;
             object[] values = matches
-                ? [entry.Name, entry.Extension, entry.SizeBytes ?? 0, HumanSize(entry.SizeBytes ?? 0), entry.ModifiedAt, entry.RelativePath, entry.AbsolutePath, file.FullSha256 ?? ""]
+                ? [entry.Name, entry.Extension, entry.SizeBytes ?? 0, FileSizeFormatter.Format(entry.SizeBytes ?? 0), entry.ModifiedAt, entry.RelativePath, entry.AbsolutePath, file.FullSha256 ?? ""]
                 : [group.GroupId, group.Files.Count, group.RecoverableBytes, entry.Name, entry.Extension, entry.SizeBytes ?? 0,
-                    HumanSize(entry.SizeBytes ?? 0), entry.ModifiedAt, entry.RelativePath, entry.AbsolutePath, file.FullSha256 ?? ""];
+                    FileSizeFormatter.Format(entry.SizeBytes ?? 0), entry.ModifiedAt, entry.RelativePath, entry.AbsolutePath, file.FullSha256 ?? ""];
             WriteValues([.. values, itemId, sourceRecord], link);
         }
 

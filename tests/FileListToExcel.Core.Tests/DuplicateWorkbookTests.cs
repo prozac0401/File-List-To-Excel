@@ -48,6 +48,7 @@ public sealed class DuplicateWorkbookTests : IDisposable
         using var zip = ZipFile.OpenRead(destination);
         Assert.Equal(new[] { "Duplicates", "Summary", "Errors", "Skipped" }, Sheets(zip));
         var sheet = Read(zip, "xl/worksheets/sheet1.xml");
+        Assert.Equal(5, sheet.Descendants(Main + "row").Count());
         Assert.Equal("1", Cell(sheet, "A2").Value); Assert.Equal("2", Cell(sheet, "B2").Value);
         Assert.Equal("4", Cell(sheet, "C2").Value); Assert.Equal("4", Cell(sheet, "F2").Value);
         Assert.Null(Cell(sheet, "C2").Attribute("t")); Assert.Null(Cell(sheet, "F2").Attribute("t"));
@@ -102,12 +103,66 @@ public sealed class DuplicateWorkbookTests : IDisposable
     {
         string destination = Path.Combine(directory, "empty.xlsx");
         var reference = matches ? File("reference") with { FullSha256 = null, QuickHash = null } : null;
-        var exported = new WorkbookWriter().WriteDuplicates(destination, Result([], reference), matches);
+        var result = Result([], reference);
+        result = result with { Stats = result.Stats with { ScannedFiles = 2 } };
+        var exported = new WorkbookWriter().WriteDuplicates(destination, result, matches);
         Assert.Equal(0, exported.EntryCount); SchemaValid(destination);
         using var zip = ZipFile.OpenRead(destination);
         Assert.Equal(4, Sheets(zip).Length); Assert.Contains("Errors", Sheets(zip)); Assert.Contains("Skipped", Sheets(zip));
         var sheet = Read(zip, "xl/worksheets/sheet1.xml"); Assert.Empty(sheet.Descendants(Main + "hyperlink"));
-        Assert.Single(Read(zip, "xl/tables/table1.xml").Descendants(Main + "autoFilter"));
+        string tableRange = matches ? "A5:J6" : "A1:M2";
+        var table = Read(zip, "xl/tables/table1.xml");
+        Assert.Equal(tableRange, (string?)table.Root?.Attribute("ref"));
+        Assert.Equal(tableRange, (string?)Assert.Single(table.Descendants(Main + "autoFilter")).Attribute("ref"));
+        Assert.Equal(matches ? "기준 파일과 내용이 같은 다른 파일이 없습니다." : "내용이 같은 파일이 없습니다.",
+            Cell(sheet, matches ? "A8" : "A4").Value);
+        Assert.DoesNotContain(sheet.Descendants(Main + "row"), row => (int?)row.Attribute("r") == (matches ? 6 : 2));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void IncompleteEmptyResultsShowIssueCountsOnTheFirstSheet(bool matches)
+    {
+        var reference = matches ? File("reference") with { FullSha256 = null } : null;
+        var result = Result([], reference, errors: [new("other", "AccessDenied", "권한 없음")],
+            skipped: [new("remote-one", "CloudOnly", "온라인 전용"), new("remote-two", "CloudOnly", "온라인 전용")]);
+        var destination = Path.Combine(directory, "partial.xlsx");
+        var exported = new WorkbookWriter().WriteDuplicates(destination, result, matches);
+        Assert.Equal(0, exported.EntryCount);
+        using var zip = ZipFile.OpenRead(destination);
+        var sheet = Read(zip, "xl/worksheets/sheet1.xml");
+        Assert.Contains("확인된 범위", Cell(sheet, matches ? "A8" : "A4").Value);
+        Assert.Contains("오류 1건 · Errors", Cell(sheet, matches ? "A9" : "A5").Value);
+        Assert.Contains("건너뛴 항목 2건 · Skipped", Cell(sheet, matches ? "A10" : "A6").Value);
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("locked")]
+    [InlineData("offline")]
+    public void UnavailableReferenceNeverClaimsThereAreNoMatches(string reason)
+    {
+        var reference = File("reference") with { FullSha256 = null, QuickHash = null };
+        var issue = new ScanError(reference.Entry.AbsolutePath, reason, reason);
+        var result = Result([], reason == "missing" ? null : reference,
+            errors: reason == "offline" ? [] : [issue], skipped: reason == "offline" ? [issue] : []);
+        var destination = Path.Combine(directory, "unavailable.xlsx");
+        new WorkbookWriter().WriteDuplicates(destination, result, matches: true);
+        using var zip = ZipFile.OpenRead(destination);
+        var sheet = Read(zip, "xl/worksheets/sheet1.xml");
+        Assert.Contains("기준 파일을 검사할 수 없어", Cell(sheet, "A8").Value);
+        Assert.Contains(reason == "offline" ? "Skipped" : "Errors", Cell(sheet, "A9").Value);
+        Assert.Empty(sheet.Descendants(Main + "hyperlink"));
+    }
+
+    [Fact]
+    public void EmptyFolderShowsThereWereNoFilesToInspect()
+    {
+        var destination = Path.Combine(directory, "empty-folder.xlsx");
+        new WorkbookWriter().WriteDuplicates(destination, Result([]));
+        using var zip = ZipFile.OpenRead(destination);
+        Assert.Equal("검사할 파일이 없습니다.", Cell(Read(zip, "xl/worksheets/sheet1.xml"), "A4").Value);
     }
 
     [Fact]
