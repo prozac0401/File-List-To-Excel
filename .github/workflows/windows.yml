@@ -32,21 +32,28 @@ jobs:
           BUILD_REF: ${{ github.ref }}
           BUILD_TAG: ${{ github.ref_name }}
         run: |
-          $version = '1.2.0'
+          $version = '1.2.1'
           if ($env:BUILD_REF.StartsWith('refs/tags/')) {
             if ($env:BUILD_TAG -notmatch '^v(\d+\.\d+\.\d+)$') { throw 'Release tags must have the form v1.2.3.' }
             $version = $Matches[1]
           }
           ./scripts/Build.ps1 -Version $version -TestInstaller
-      - name: Verify upgrade from the published 1.1.0 package
+      - name: Verify upgrades from published 1.1.0 and 1.2.0 packages
         run: |
-          $previous = Join-Path $PWD 'artifacts/previous-release/FileListToExcel-1.1.0-win-x64.msi'
-          New-Item -ItemType Directory -Path (Split-Path -Parent $previous) -Force | Out-Null
-          Invoke-WebRequest -Uri 'https://github.com/prozac0401/File-List-To-Excel/releases/download/v1.1.0/FileListToExcel-1.1.0-win-x64.msi' -OutFile $previous
-          if ((Get-FileHash -LiteralPath $previous -Algorithm SHA256).Hash -ne '14af126d51684e61f39a334db63a572c69926a016d043d217e8866ee05a33ab0') { throw 'The published 1.1.0 fixture checksum does not match.' }
           $current = @(Get-ChildItem artifacts/release -Filter '*.msi' -File)
           if ($current.Count -ne 1) { throw 'Expected exactly one current installer.' }
-          ./scripts/Test-Upgrade.ps1 -PreviousMsiPath $previous -MsiPath $current[0].FullName
+          $directory = New-Item -ItemType Directory -Path 'artifacts/previous-release' -Force
+          $checksums = [ordered]@{
+            '1.1.0' = '14af126d51684e61f39a334db63a572c69926a016d043d217e8866ee05a33ab0'
+            '1.2.0' = '7690bab04bafd6d83bb1fb88c2fbf681204fb8f8a6b1f8993847ccd1a6933364'
+          }
+          foreach ($version in $checksums.Keys) {
+            $name = "FileListToExcel-$version-win-x64.msi"
+            $previous = Join-Path $directory.FullName $name
+            Invoke-WebRequest -Uri "https://github.com/prozac0401/File-List-To-Excel/releases/download/v$version/$name" -OutFile $previous
+            if ((Get-FileHash -LiteralPath $previous -Algorithm SHA256).Hash -ne $checksums[$version]) { throw "The published $version fixture checksum does not match." }
+            ./scripts/Test-Upgrade.ps1 -PreviousMsiPath $previous -MsiPath $current[0].FullName
+          }
       - name: Keep test evidence
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

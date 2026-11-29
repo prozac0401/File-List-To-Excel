@@ -106,11 +106,11 @@ inline std::string Capture(IDispatch *app, const std::wstring &requestId)
 {
     auto selected = Locate(app);
     auto areas = Obj(selected.selection.get(), L"Areas");
-    long count = Call(areas.get(), L"Count").Number();
-    if (count > 10000)
+    long areaCount = Call(areas.get(), L"Count").Number();
+    if (areaCount > 10000)
         throw std::runtime_error("Too many selection areas");
     std::set<long> rows;
-    for (long n = 1; n <= count; ++n)
+    for (long n = 1; n <= areaCount; ++n)
     {
         auto area = Obj(areas.get(), L"Item", {V(n)});
         auto hit = Intersection(app, area.get(), selected.body.get());
