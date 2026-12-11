@@ -34,7 +34,7 @@ public sealed partial class WorkbookWriter
                 var sheets = new List<SheetInfo> { firstInfo };
                 IReadOnlyList<(string Label, string Value)>? metadata = matches ?
                 [
-                    ("기준 파일", result.ReferenceFile?.Entry.AbsolutePath ?? "검사할 수 없음 — Errors/Skipped 확인"),
+                    ("기준 파일", result.ReferenceFile?.Entry.AbsolutePath ?? result.Scope?.ReferencePath ?? "검사할 수 없음 — Errors/Skipped 확인"),
                     ("크기", result.ReferenceFile?.Entry.SizeBytes is { } size ? FileSizeFormatter.Format(size) : "알 수 없음"),
                     ("SHA-256", result.ReferenceFile?.FullSha256 ?? "미계산 (비교 후보 없음 또는 검사 불가)")
                 ] : null;
@@ -98,28 +98,42 @@ public sealed partial class WorkbookWriter
                     if (rowCount == 0) first.WriteEmptyDuplicateNotice(result, matches);
                 }
 
-                var summaryInfo = new SheetInfo(sheets.Count + 1, "Summary", ["항목", "값"]);
-                sheets.Add(summaryInfo);
-                using (var summary = new SheetBuilder(archive, summaryInfo, [34, 90]))
+                int summaryPart = 1;
+                using var scopeRows = ScopeRows(result.Scope).GetEnumerator();
+                bool moreScopeRows = scopeRows.MoveNext();
+                do
                 {
-                    summary.WriteValues(["검사 파일수", result.Stats.ScannedFiles]);
-                    summary.WriteValues(["중복 그룹", result.Groups.Count]);
-                    summary.WriteValues([matches ? "발견한 동일 파일" : "중복 그룹 내 파일수", matches ? rowCount : result.DuplicateFileCount]);
-                    summary.WriteValues(["예상 중복 용량 (byte)", result.RecoverableBytes]);
-                    summary.WriteValues(["예상 중복 용량", FileSizeFormatter.Format(result.RecoverableBytes)]);
-                    summary.WriteValues(["용량 설명", "각 그룹에서 한 파일을 남긴다고 가정한 이론적 값입니다. 삭제 권고가 아닙니다."]);
-                    summary.WriteValues(["건너뛴 항목", result.Skipped.Count]);
-                    summary.WriteValues(["오류", errors.Count]);
-                    summary.WriteValues(["크기 후보", result.Stats.SizeCandidates]);
-                    summary.WriteValues(["Quick Fingerprint 통과 후보", result.Stats.QuickCandidates]);
-                    summary.WriteValues(["Quick Fingerprint 계산 횟수", result.Stats.QuickHashCount]);
-                    summary.WriteValues(["전체 SHA-256 계산 횟수", result.Stats.FullHashCount]);
-                    summary.WriteValues(["캐시 재사용 파일수", result.Stats.CacheHitCount]);
-                    summary.WriteValues(["원본 읽기량 (byte)", result.Stats.BytesRead]);
-                    summary.WriteValues(["검사 시간 (초)", result.Stats.Elapsed.TotalSeconds]);
-                    summary.WriteValues(["비교 방법", "크기 → Quick Fingerprint → SHA-256. 1 MiB 이하는 전체 SHA-256을 한 번 계산합니다."]);
-                    summary.WriteValues(["안전 정책", "원본 변경 없음. Cloud-only 및 Reparse Point는 제외합니다."]);
-                }
+                    var summaryInfo = new SheetInfo(sheets.Count + 1, summaryPart == 1 ? "Summary" : $"Summary_{summaryPart}", ["항목", "값"]);
+                    sheets.Add(summaryInfo);
+                    using var summary = new SheetBuilder(archive, summaryInfo, [34, 90]);
+                    if (summaryPart == 1)
+                    {
+                        summary.WriteValues(["검사 파일수", result.Stats.ScannedFiles]);
+                        summary.WriteValues(["중복 그룹", result.Groups.Count]);
+                        summary.WriteValues([matches ? "발견한 동일 파일" : "중복 그룹 내 파일수", matches ? rowCount : result.DuplicateFileCount]);
+                        summary.WriteValues(["예상 중복 용량 (byte)", result.RecoverableBytes]);
+                        summary.WriteValues(["예상 중복 용량", FileSizeFormatter.Format(result.RecoverableBytes)]);
+                        summary.WriteValues(["용량 설명", "각 그룹에서 한 파일을 남긴다고 가정한 이론적 값입니다. 삭제 권고가 아닙니다."]);
+                        summary.WriteValues(["건너뛴 항목", result.Skipped.Count]);
+                        summary.WriteValues(["오류", errors.Count]);
+                        summary.WriteValues(["크기 후보", result.Stats.SizeCandidates]);
+                        summary.WriteValues(["Quick Fingerprint 통과 후보", result.Stats.QuickCandidates]);
+                        summary.WriteValues(["Quick Fingerprint 계산 횟수", result.Stats.QuickHashCount]);
+                        summary.WriteValues(["전체 SHA-256 계산 횟수", result.Stats.FullHashCount]);
+                        summary.WriteValues(["캐시 재사용 파일수", result.Stats.CacheHitCount]);
+                        summary.WriteValues(["원본 읽기량 (byte)", result.Stats.BytesRead]);
+                        summary.WriteValues(["검사 시간 (초)", result.Stats.Elapsed.TotalSeconds]);
+                        summary.WriteValues(["비교 방법", "크기 → Quick Fingerprint → SHA-256. 1 MiB 이하는 전체 SHA-256을 한 번 계산합니다."]);
+                        summary.WriteValues(["안전 정책", "원본 변경 없음. Cloud-only 및 Reparse Point는 제외합니다."]);
+                    }
+                    while (moreScopeRows && summary.Rows < RowsPerSheet)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        summary.WriteValues(scopeRows.Current);
+                        moreScopeRows = scopeRows.MoveNext();
+                    }
+                    summaryPart++;
+                } while (moreScopeRows);
                 WriteIssues("Errors", errors);
                 WriteIssues("Skipped", result.Skipped);
                 cancellationToken.ThrowIfCancellationRequested();
@@ -158,6 +172,27 @@ public sealed partial class WorkbookWriter
         {
             try { if (File.Exists(staging)) File.Delete(staging); } catch (IOException) { }
         }
+    }
+
+    private static IEnumerable<object[]> ScopeRows(DuplicateScanScope? scope)
+    {
+        // Results produced directly by DuplicateDetector carry no Explorer/CLI selection.
+        if (scope is null) yield break;
+        string mode = scope.Mode switch
+        {
+            DuplicateMode.Folders => "폴더 중복 파일 찾기",
+            DuplicateMode.SelectedFiles => "선택 파일 중 중복 찾기",
+            DuplicateMode.Matches => "같은 파일 찾기",
+            _ => throw new ArgumentOutOfRangeException(nameof(scope))
+        };
+        yield return ["요청한 검사 방식", mode];
+        yield return ["하위 폴더 포함", scope.Mode == DuplicateMode.SelectedFiles ? "아니요" : "예"];
+        if (scope.Mode == DuplicateMode.Matches)
+            yield return ["요청한 기준 파일", scope.ReferencePath ?? ""];
+        else
+            yield return [scope.Mode == DuplicateMode.Folders ? "요청한 폴더 수" : "요청한 파일 수", scope.SelectedCount];
+        foreach (string path in scope.RequestedFolders)
+            yield return ["요청한 검사 폴더", path];
     }
 
     private static List<(string Text, string? TargetLocation)> DuplicateNotices(DuplicateResult result, int exportWarnings)

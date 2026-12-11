@@ -3,7 +3,12 @@ namespace FileListToExcel.Core;
 public enum DuplicateStage { FindingFiles, SizeGrouping, QuickFingerprint, FullHash, Completed }
 
 public sealed record DuplicateProgress(DuplicateStage Stage, long FileCount, long SizeCandidates,
-    long QuickCandidates, long HashedFiles, string CurrentPath);
+    long QuickCandidates, long HashedFiles, string CurrentPath)
+{
+    public IReadOnlyList<FileHashProgress> ActiveFullReads { get; init; } = [];
+}
+
+public sealed record FileHashProgress(string Path, long BytesRead, long TotalBytes);
 
 public sealed record DuplicateFile(FileEntry Entry, string? QuickHash, string? FullSha256);
 
@@ -20,9 +25,13 @@ public sealed record DuplicateStatistics(long ScannedFiles, long SizeCandidates,
     public long HashedFiles => QuickHashCount + FullHashCount;
 }
 
+/// <summary>Requested scope, including folders or a reference that could not be inspected. File-only selections retain their count.</summary>
+public sealed record DuplicateScanScope(DuplicateMode Mode, int SelectedCount, IReadOnlyList<string> RequestedFolders, string? ReferencePath = null);
+
 public sealed record DuplicateResult(IReadOnlyList<DuplicateGroup> Groups, DuplicateFile? ReferenceFile,
     DuplicateStatistics Stats, IReadOnlyList<ScanError> Errors, IReadOnlyList<ScanError> Skipped)
 {
+    public DuplicateScanScope? Scope { get; init; }
     public long DuplicateFileCount => Groups.Sum(group => (long)group.Files.Count);
     public long RecoverableBytes => Groups.Sum(group => group.RecoverableBytes);
 }
@@ -44,6 +53,9 @@ public interface IFileContentHasher
 {
     Task<ContentHash> QuickAsync(string path, long sizeBytes, CancellationToken cancellationToken);
     Task<ContentHash> FullAsync(string path, CancellationToken cancellationToken);
+    // Optional synchronous observer receives cumulative bytes and length for this open file only.
+    Task<ContentHash> FullAsync(string path, CancellationToken cancellationToken, Action<long, long> reportRead)
+        => FullAsync(path, cancellationToken);
 }
 
 /// <summary>Called with freshly read metadata before opening any contents, including cache hits.</summary>

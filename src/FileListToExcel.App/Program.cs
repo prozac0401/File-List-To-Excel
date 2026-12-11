@@ -63,13 +63,12 @@ internal static class Program
         {
             var directory = Path.Combine(Path.GetTempPath(), "FileListToExcel");
             Directory.CreateDirectory(directory);
-            var prefix = options.DuplicateRequest is null ? "FileList" : options.DuplicateRequest.Mode == DuplicateMode.Matches ? "Matches" : "Duplicates";
-            destination = Path.Combine(directory, $"{prefix}_{DateTime.Now:yyyyMMdd_HHmmss}_{Guid.NewGuid():N}.xlsx");
+            destination = Path.Combine(directory, WorkbookFileName.Create(options));
         }
         if (options.DuplicateRequest is { } duplicateRequest)
         {
             using var cache = options.NoCache ? null : new SqliteHashCache();
-            var duplicateProgress = new DuplicateProgressAdapter(progress);
+            var duplicateProgress = progress is null ? null : new DuplicateProgressAdapter(progress);
             var result = new DuplicateScanService(cache).ScanAsync(duplicateRequest, duplicateProgress, cancellation).GetAwaiter().GetResult();
             cancellation.ThrowIfCancellationRequested();
             progress?.Report(new(result.Stats.ScannedFiles, result.Errors.Count, "Excel 결과 저장 중…"));

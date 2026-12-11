@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
@@ -43,14 +44,22 @@ public sealed class FileContentHasher : IFileContentHasher
         finally { ArrayPool<byte>.Shared.Return(buffer); }
     }
 
-    public async Task<ContentHash> FullAsync(string path, CancellationToken cancellationToken)
+    public Task<ContentHash> FullAsync(string path, CancellationToken cancellationToken)
+        => ReadFullAsync(path, cancellationToken, null);
+
+    public Task<ContentHash> FullAsync(string path, CancellationToken cancellationToken, Action<long, long> reportRead)
+        => ReadFullAsync(path, cancellationToken, reportRead);
+
+    private static async Task<ContentHash> ReadFullAsync(string path, CancellationToken cancellationToken, Action<long, long>? reportRead)
     {
         cancellationToken.ThrowIfCancellationRequested();
         await using var stream = Open(path, FileOptions.SequentialScan);
         var before = ReadStamp(stream, path);
+        reportRead?.Invoke(0, before.Length);
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         byte[] buffer = ArrayPool<byte>.Shared.Rent(StreamBufferSize);
         long bytesRead = 0;
+        long lastReport = Stopwatch.GetTimestamp();
         try
         {
             while (true)
@@ -60,9 +69,20 @@ public sealed class FileContentHasher : IFileContentHasher
                 if (count == 0) break;
                 hash.AppendData(buffer, 0, count);
                 bytesRead += count;
+                if (reportRead is not null)
+                {
+                    long now = Stopwatch.GetTimestamp();
+                    if (bytesRead < before.Length && (bytesRead == count || Stopwatch.GetElapsedTime(lastReport, now).TotalMilliseconds >= 200))
+                    {
+                        reportRead(bytesRead, before.Length);
+                        lastReport = now;
+                    }
+                }
             }
             cancellationToken.ThrowIfCancellationRequested();
             VerifyUnchanged(stream, path, before);
+            if (before.Length != bytesRead) throw new FileChangedDuringScanException("검사 중 파일의 실제 읽기 길이가 변경되었습니다.");
+            if (bytesRead > 0) reportRead?.Invoke(bytesRead, before.Length);
             return new(Convert.ToHexString(hash.GetHashAndReset()), bytesRead);
         }
         finally { ArrayPool<byte>.Shared.Return(buffer); }

@@ -40,10 +40,35 @@ public sealed class DuplicateDetector
         if (referencePath is not null && reference is null) throw new ArgumentException("The reference file must be present in the scanned entries.", nameof(referencePath));
         long sizeCandidates = 0, quickCandidates = 0, quickHashes = 0, fullHashes = 0, cacheHits = 0, bytesRead = 0;
         var progressGate = new object();
+        var activeReads = new Dictionary<Candidate, FileHashProgress>(workerCount);
+        // Serialize snapshot publication so a worker cannot overwrite its peer's newer progress.
+        void Publish(DuplicateStage stage, string path) => progress?.Report(new(stage, states.LongLength,
+            sizeCandidates, quickCandidates, Interlocked.Read(ref quickHashes) + Interlocked.Read(ref fullHashes), path)
+            { ActiveFullReads = activeReads.Count == 0 ? [] : [.. activeReads.Values] });
         void Report(DuplicateStage stage, string path = "")
         {
-            lock (progressGate)
-                progress?.Report(new(stage, states.LongLength, sizeCandidates, quickCandidates, quickHashes + fullHashes, path));
+            if (progress is not null) lock (progressGate) Publish(stage, path);
+        }
+        async Task<ContentHash> ReadFull(Candidate state, bool showBytes, CancellationToken token)
+        {
+            string path = state.Entry.AbsolutePath;
+            if (!showBytes || progress is null) return await hasher.FullAsync(path, token).ConfigureAwait(false);
+            try
+            {
+                return await hasher.FullAsync(path, token, (read, total) =>
+                {
+                    lock (progressGate)
+                    {
+                        activeReads[state] = new(path, read, total);
+                        Publish(DuplicateStage.FullHash, path);
+                    }
+                }).ConfigureAwait(false);
+            }
+            finally
+            {
+                lock (progressGate)
+                    if (activeReads.Remove(state)) Publish(DuplicateStage.FullHash, path);
+            }
         }
         bool Validate(Candidate state)
         {
@@ -109,7 +134,7 @@ public sealed class DuplicateDetector
                     else
                     {
                         Interlocked.Increment(ref fullHashes);
-                        var hash = await hasher.FullAsync(state.Entry.AbsolutePath, token).ConfigureAwait(false);
+                        var hash = await ReadFull(state, full, token).ConfigureAwait(false);
                         state.FullHash = hash.Hash;
                         Interlocked.Add(ref bytesRead, hash.BytesRead);
                     }

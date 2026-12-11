@@ -23,14 +23,19 @@ public sealed class DuplicateScanService(IDuplicateHashCache? cache = null)
         var identity = new PathIdentity();
         var files = new Dictionary<string, FileEntry>(StringComparer.Ordinal);
         var roots = new List<string>();
+        var requestedFolders = new List<string>();
+        string? requestedReference = null;
         string? referencePath = null;
-        foreach (var path in request.Paths)
+        foreach (var selected in request.Paths)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            string path = selected ?? string.Empty;
+            string fullPath = path;
+            string? parent = null;
             try
             {
-                var fullPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
-                string? parent = Path.GetDirectoryName(fullPath);
+                fullPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+                parent = Path.GetDirectoryName(fullPath);
                 if (parent is not null && DuplicatePathPolicy.CheckDirectoryChain(parent) is { } parentIssue)
                 {
                     AddIssue(parentIssue); continue;
@@ -54,7 +59,18 @@ public sealed class DuplicateScanService(IDuplicateHashCache? cache = null)
                 else roots.Add(fullPath);
             }
             catch (Exception ex) when (DuplicatePathPolicy.IsFileError(ex)) { errors.Add(DuplicatePathPolicy.Error(path, ex)); }
+            finally
+            {
+                // The report describes the user's selection even if this input was missing, skipped, or empty.
+                if (request.Mode == DuplicateMode.Folders) requestedFolders.Add(fullPath);
+                if (request.Mode == DuplicateMode.Matches)
+                {
+                    requestedReference = fullPath;
+                    if (parent is not null) requestedFolders.Add(parent);
+                }
+            }
         }
+        var scope = new DuplicateScanScope(request.Mode, request.Paths.Count, requestedFolders.AsReadOnly(), requestedReference);
         var scanMode = request.Mode == DuplicateMode.SelectedFiles ? ScanMode.SelectedItems : ScanMode.Recursive;
         var scannerProgress = new CallbackProgress(value => progress?.Report(new(DuplicateStage.FindingFiles,
             files.Count, 0, 0, 0, value.CurrentPath)));
@@ -77,13 +93,14 @@ public sealed class DuplicateScanService(IDuplicateHashCache? cache = null)
         {
             if (referencePath is not null && !errors.Any(error => error.Path == referencePath))
                 errors.Add(new(referencePath, "ReferenceUnavailable", "기준 파일을 검사할 수 없습니다."));
-            return new([], null, new(files.Count, 0, 0, 0, 0, 0, 0, timer.Elapsed), errors, skipped);
+            return new([], null, new(files.Count, 0, 0, 0, 0, 0, 0, timer.Elapsed), errors, skipped) { Scope = scope };
         }
         int workers = roots.Any(path => path.StartsWith(@"\\", StringComparison.Ordinal)) ? 1 : 2;
         var result = await new DuplicateDetector(cache, workerCount: workers).DetectAsync(files.Values.ToArray(), referencePath, progress, cancellationToken).ConfigureAwait(false);
         timer.Stop();
         return result with
         {
+            Scope = scope,
             Stats = result.Stats with { Elapsed = timer.Elapsed },
             Errors = errors.Concat(result.Errors).ToArray(),
             Skipped = skipped.Concat(result.Skipped).ToArray()

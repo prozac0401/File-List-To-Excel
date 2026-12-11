@@ -27,6 +27,10 @@ public sealed class DuplicateWorkbookTests : IDisposable
     private static XDocument Read(ZipArchive zip, string name) { using var stream = zip.GetEntry(name)!.Open(); return XDocument.Load(stream); }
     private static XElement Cell(XDocument sheet, string address) => sheet.Descendants(Main + "c").Single(cell => (string?)cell.Attribute("r") == address);
     private static string[] Sheets(ZipArchive zip) => Read(zip, "xl/workbook.xml").Descendants(Main + "sheet").Select(sheet => (string)sheet.Attribute("name")!).ToArray();
+    private static string[] ValuesFor(XDocument summary, string label) => summary.Descendants(Main + "row")
+        .Select(row => row.Elements(Main + "c").ToArray())
+        .Where(cells => cells.Length == 2 && cells[0].Value == label)
+        .Select(cells => cells[1].Value).ToArray();
     private static void SchemaValid(string path)
     {
         using var document = SpreadsheetDocument.Open(path, false);
@@ -94,6 +98,88 @@ public sealed class DuplicateWorkbookTests : IDisposable
         Assert.Equal("5", (string?)sheet.Descendants(Main + "pane").Single().Attribute("ySplit"));
         Assert.Equal("A6", (string?)sheet.Descendants(Main + "hyperlink").Single().Attribute("ref"));
         Assert.Equal("A5:J6", (string?)Read(zip, "xl/tables/table1.xml").Root?.Attribute("ref"));
+    }
+
+    [Fact]
+    public async Task SavedFolderScopeIncludesNormalizedUniqueEmptyAndMissingRoots()
+    {
+        string duplicates = Directory.CreateDirectory(Path.Combine(directory, "duplicates")).FullName;
+        string unique = Directory.CreateDirectory(Path.Combine(directory, "unique")).FullName;
+        string empty = Directory.CreateDirectory(Path.Combine(directory, "empty")).FullName;
+        string missing = Path.Combine(directory, "missing");
+        System.IO.File.WriteAllText(Path.Combine(duplicates, "one"), "same");
+        System.IO.File.WriteAllText(Path.Combine(duplicates, "two"), "same");
+        System.IO.File.WriteAllText(Path.Combine(unique, "three"), "different");
+        string[] requested = [Path.Combine(duplicates, "."), unique + Path.DirectorySeparatorChar, empty, missing];
+        var result = await new DuplicateScanService().ScanAsync(new(requested, DuplicateMode.Folders));
+        Assert.Single(result.Groups);
+        Assert.Contains(result.Errors, error => error.Path == missing);
+        requested[0] = "selection changed after scan";
+
+        string output = Path.Combine(directory, "folder-scope.xlsx");
+        new WorkbookWriter().WriteDuplicates(output, result);
+        SchemaValid(output);
+        using var zip = ZipFile.OpenRead(output);
+        var summary = Read(zip, "xl/worksheets/sheet2.xml");
+        Assert.Equal("전체 SHA-256 계산 횟수", Cell(summary, "A13").Value);
+        Assert.Equal(result.Stats.FullHashCount.ToString(CultureInfo.InvariantCulture), Cell(summary, "B13").Value);
+        Assert.Equal("캐시 재사용 파일수", Cell(summary, "A14").Value);
+        Assert.Equal(result.Stats.CacheHitCount.ToString(CultureInfo.InvariantCulture), Cell(summary, "B14").Value);
+        Assert.Equal("폴더 중복 파일 찾기", Assert.Single(ValuesFor(summary, "요청한 검사 방식")));
+        Assert.Equal("예", Assert.Single(ValuesFor(summary, "하위 폴더 포함")));
+        Assert.Equal("4", Assert.Single(ValuesFor(summary, "요청한 폴더 수")));
+        Assert.Equal(new[] { duplicates, unique, empty, missing }, ValuesFor(summary, "요청한 검사 폴더"));
+    }
+
+    [Fact]
+    public async Task SelectedFileScopeRecordsRequestedCountWithoutListingIndividualPaths()
+    {
+        string first = Path.Combine(directory, "first"), second = Path.Combine(directory, "second"), missing = Path.Combine(directory, "missing");
+        System.IO.File.WriteAllText(first, "one"); System.IO.File.WriteAllText(second, "two");
+        var result = await new DuplicateScanService().ScanAsync(new([first, second, missing], DuplicateMode.SelectedFiles));
+        string output = Path.Combine(directory, "file-scope.xlsx");
+        new WorkbookWriter().WriteDuplicates(output, result);
+        using var zip = ZipFile.OpenRead(output);
+        var summary = Read(zip, "xl/worksheets/sheet2.xml");
+        Assert.Equal("선택 파일 중 중복 찾기", Assert.Single(ValuesFor(summary, "요청한 검사 방식")));
+        Assert.Equal("아니요", Assert.Single(ValuesFor(summary, "하위 폴더 포함")));
+        Assert.Equal("3", Assert.Single(ValuesFor(summary, "요청한 파일 수")));
+        Assert.Empty(ValuesFor(summary, "요청한 검사 폴더"));
+        Assert.DoesNotContain(directory, summary.Root!.Value);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task MatchScopeKeepsTheRequestedReferenceAndSearchParent(bool exists)
+    {
+        string reference = Path.Combine(directory, "reference");
+        if (exists) System.IO.File.WriteAllText(reference, "unique");
+        var result = await new DuplicateScanService().ScanAsync(new([Path.Combine(directory, ".", "reference")], DuplicateMode.Matches));
+        Assert.Equal(exists, result.ReferenceFile is not null);
+        string output = Path.Combine(directory, "match-scope.xlsx");
+        new WorkbookWriter().WriteDuplicates(output, result, matches: true);
+        using var zip = ZipFile.OpenRead(output);
+        var summary = Read(zip, "xl/worksheets/sheet2.xml");
+        Assert.Equal("같은 파일 찾기", Assert.Single(ValuesFor(summary, "요청한 검사 방식")));
+        Assert.Equal("예", Assert.Single(ValuesFor(summary, "하위 폴더 포함")));
+        Assert.Equal(reference, Assert.Single(ValuesFor(summary, "요청한 기준 파일")));
+        Assert.Equal(directory, Assert.Single(ValuesFor(summary, "요청한 검사 폴더")));
+        Assert.Equal(reference, Cell(Read(zip, "xl/worksheets/sheet1.xml"), "B1").Value);
+    }
+
+    [Fact]
+    public void LargeRequestedFolderScopeContinuesWithoutDroppingPaths()
+    {
+        var folders = Enumerable.Range(1, WorkbookWriter.RowsPerSheet).Select(i => Path.Combine(directory, $"root-{i}")).ToArray();
+        var result = Result([]) with { Scope = new(DuplicateMode.Folders, folders.Length, folders) };
+        string output = Path.Combine(directory, "large-scope.xlsx");
+        new WorkbookWriter().WriteDuplicates(output, result);
+        using var zip = ZipFile.OpenRead(output);
+        Assert.Equal(new[] { "Duplicates", "Summary", "Summary_2", "Errors", "Skipped" }, Sheets(zip));
+        Assert.Equal(WorkbookWriter.RowsPerSheet + 1, Count(zip, "xl/worksheets/sheet2.xml", "row"));
+        var lastPaths = ValuesFor(Read(zip, "xl/worksheets/sheet3.xml"), "요청한 검사 폴더");
+        Assert.Equal(folders[^20..], lastPaths);
     }
 
     [Theory]
