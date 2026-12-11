@@ -13,7 +13,7 @@ The MSI requires native Intel/AMD x64 Windows (ARM64 is rejected) and installs f
 
 Build from a 64-bit Windows PowerShell session with .NET SDK 10.0.401, Visual Studio 2022 C++ build tools and Windows SDK, and CMake available:
 
-    ./scripts/Build.ps1 -Version 1.2.2 -TestInstaller
+    ./scripts/Build.ps1 -Version 1.2.3 -TestInstaller
 
 The optional NativeToolchain parameter accepts a portable llvm-mingw installation. A matching .tools/llvm-mingw* directory is detected automatically for local development. CI uses MSVC.
 

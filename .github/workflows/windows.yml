@@ -32,13 +32,13 @@ jobs:
           BUILD_REF: ${{ github.ref }}
           BUILD_TAG: ${{ github.ref_name }}
         run: |
-          $version = '1.2.2'
+          $version = '1.2.3'
           if ($env:BUILD_REF.StartsWith('refs/tags/')) {
             if ($env:BUILD_TAG -notmatch '^v(\d+\.\d+\.\d+)$') { throw 'Release tags must have the form v1.2.3.' }
             $version = $Matches[1]
           }
           ./scripts/Build.ps1 -Version $version -TestInstaller
-      - name: Verify upgrades from published 1.1.0, 1.2.0, and 1.2.1 packages
+      - name: Verify upgrades from published packages through 1.2.2
         run: |
           $current = @(Get-ChildItem artifacts/release -Filter '*.msi' -File)
           if ($current.Count -ne 1) { throw 'Expected exactly one current installer.' }
@@ -47,6 +47,7 @@ jobs:
             '1.1.0' = '14af126d51684e61f39a334db63a572c69926a016d043d217e8866ee05a33ab0'
             '1.2.0' = '7690bab04bafd6d83bb1fb88c2fbf681204fb8f8a6b1f8993847ccd1a6933364'
             '1.2.1' = 'c8ff4c979f1aafe923125b7dd498419c9052abb060c37f58a19a5caa8c3af1f4'
+            '1.2.2' = '15110bf49a01a953f69a06d73fcdea8d643dc8c7b72621aa25e4a7c70ffd2c06'
           }
           foreach ($version in $checksums.Keys) {
             $name = "FileListToExcel-$version-win-x64.msi"
