@@ -13,7 +13,7 @@ The MSI requires native Intel/AMD x64 Windows (ARM64 is rejected) and installs f
 
 Build from a 64-bit Windows PowerShell session with .NET SDK 10.0.401, Visual Studio 2022 C++ build tools and Windows SDK, and CMake available:
 
-    ./scripts/Build.ps1 -Version 1.2.1 -TestInstaller
+    ./scripts/Build.ps1 -Version 1.2.2 -TestInstaller
 
 The optional NativeToolchain parameter accepts a portable llvm-mingw installation. A matching .tools/llvm-mingw* directory is detected automatically for local development. CI uses MSVC.
 
@@ -29,7 +29,7 @@ The feature-tree setup page offers **Excel에서 선택한 파일 복사**. It i
 
 To add the Excel feature to a core-only installation of this build, open **Windows Settings → Apps → Installed apps → File List to Excel → … → Modify**. In the setup wizard, choose **Next → Change**. Click the icon beside **Excel에서 선택한 파일 복사 (선택)** and choose **Will be installed on local hard drive**. Continue with **Next → Change → Finish**. If Windows Installer requests its source, browse to the MSI for the installed version. Save your workbooks, close Excel, and reopen it. Right-click a data cell in a generated Files, Duplicates, or Matches table to use **파일목록 → 선택한 파일 복사…**.
 
-The published v1.2.1 installer disables Modify. For that version, upgrade to an installer with this maintenance option before following the steps above.
+The published v1.2.1 installer disables Modify. For that version, upgrade to v1.2.2 or later before following the steps above.
 
 Excel ProgID: `FileListToExcel.ExcelAddIn`; CLSID: `{0B1E297C-42CC-48A4-A973-3AA8EAF26795}`. These keys and the unique menu tags are independent from Explorer, roster matching, and Workspace. `LoadBehavior=3` is written for initial setup. Existing known load states, including user/Office disabled states, are normalized from MSI registry-search DWORD encoding and preserved on repair/upgrade. An unrecognized existing value fails closed to disabled. No background process monitors or restores this setting.
 

@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '1.2.1',
+    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '1.2.2',
     [string]$ProjectUrl = 'https://github.com/prozac0401/File-List-To-Excel',
     [string]$NativeToolchain,
     [switch]$TestInstaller

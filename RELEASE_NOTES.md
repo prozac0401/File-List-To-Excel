@@ -1,13 +1,11 @@
-# File List to Excel v1.2.1
+# File List to Excel v1.2.2
 
-대소문자를 구분하는 폴더에서 파일이 누락되던 문제를 해결했습니다. 대량 선택이 빨라졌고, 중복 검사가 비어 있거나 일부 파일만 복사됐을 때 그 이유를 확인할 수 있습니다.
+이번 버전은 검사에서 빠진 항목을 확인하고, 복사 목적지를 다시 고르고, 설치 후 Excel 연동을 추가하는 과정을 개선했습니다.
 
-- **대소문자가 다른 파일**을 각각 처리합니다. 예를 들어 대소문자를 구분하는 폴더의 `A.txt`와 `a.txt`가 파일 목록, 중복 검사, Excel 선택 복사에 모두 포함됩니다. 이전 해시 캐시는 각 중복 후보를 처음 검사할 때 다시 계산합니다.
-- **대량 선택** 시 탐색기 우클릭 메뉴가 선택 경로를 한 번에 읽습니다. Excel 추가 기능도 연속된 선택 행을 묶어서 읽으며, 필터로 숨긴 행은 계속 제외합니다.
-- **중복 검사 결과가 0건**이면 첫 시트에서 동일 파일이 없는 경우와 파일을 검사하지 못한 경우를 구분해 안내합니다. 오류와 건너뛴 항목이 있으면 건수와 상세 시트도 표시합니다.
-- **일부 파일만 복사됐을 때** ‘작업 결과 보기’에서 빠진 파일과 이유를 먼저 확인할 수 있습니다. 완료 화면은 중복 선택·제외·실패·취소 건수를 구분하고, 예상 용량과 전송량은 KB·MB·GB 등으로 표시합니다.
-- **결과 통합문서가 자동으로 열리지 않으면** ‘폴더에서 보기’로 생성된 파일을 탐색기에서 선택하거나 ‘경로 복사’로 전체 경로를 복사할 수 있습니다.
+- **검사 누락 확인** — 일반 목록과 중복 검사에서 일부 항목을 읽지 못했을 때 첫 시트에 건수가 표시됩니다. ‘상세 보기’를 누르면 해당 기록으로 이동합니다. Excel 링크나 선택 복사 정보에만 문제가 있는 경우는 따로 표시합니다.
+- **복사 목적지 다시 선택** — 새 복사 폴더를 만들 수 없으면 ‘다른 폴더 선택’으로 다시 시도할 수 있습니다. Excel에서 선택한 행은 유지되며 복사 시점에 원본 상태를 다시 확인합니다.
+- **설치 후 Excel 연동 추가** — 본체만 설치한 경우에도 Windows 설정 → 앱 → 설치된 앱 → File List to Excel → 수정(변경)에서 ‘Excel에서 선택한 파일 복사’를 추가할 수 있습니다. 완료 후 열려 있는 통합문서를 저장하고 Excel을 다시 여세요.
 
-Windows 11 x64용 사용자별 설치 파일은 [FileListToExcel-1.2.1-win-x64.msi](https://github.com/prozac0401/File-List-To-Excel/releases/download/v1.2.1/FileListToExcel-1.2.1-win-x64.msi)입니다. 파일 무결성은 [SHA256SUMS.txt](https://github.com/prozac0401/File-List-To-Excel/releases/download/v1.2.1/SHA256SUMS.txt)로 확인할 수 있습니다.
+Windows 11 x64용 사용자별 설치 파일을 내려받으세요. [설치 파일](https://github.com/prozac0401/File-List-To-Excel/releases/download/v1.2.2/FileListToExcel-1.2.2-win-x64.msi) · [SHA-256 체크섬](https://github.com/prozac0401/File-List-To-Excel/releases/download/v1.2.2/SHA256SUMS.txt)
 
-Excel 선택 복사 연동을 사용 중이면 작업 중인 통합문서를 저장하고 Excel을 종료한 뒤 업데이트하세요. 배포 바이너리는 Authenticode 서명이 없어 Windows에서 게시자 경고가 표시될 수 있습니다. [설치·사용 안내](https://github.com/prozac0401/File-List-To-Excel/blob/v1.2.1/README.md)
+Excel 연동을 사용 중이면 작업 중인 통합문서를 저장하고 Excel을 종료한 뒤 업데이트하세요. 배포 파일은 Authenticode 서명이 없어 Windows에서 게시자 경고가 표시될 수 있습니다. [설치·사용 안내](https://github.com/prozac0401/File-List-To-Excel/blob/v1.2.2/README.md)

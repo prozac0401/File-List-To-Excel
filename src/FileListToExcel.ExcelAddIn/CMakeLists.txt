@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(FileListToExcelExcelAddIn VERSION 1.2.1 LANGUAGES CXX)
+project(FileListToExcelExcelAddIn VERSION 1.2.2 LANGUAGES CXX)
 if(NOT WIN32)
  message(FATAL_ERROR "Excel add-in requires Windows")
 endif()
