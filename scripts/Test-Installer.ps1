@@ -66,7 +66,15 @@ function Assert-ExcelRegistration([bool]$Expected, [int]$ExpectedLoadBehavior = 
 }
 
 $windowsInstaller = New-Object -ComObject WindowsInstaller.Installer
+if (@($windowsInstaller.RelatedProducts('{138C25B0-CA8D-47D7-AE96-8B5F7B2D69A1}')).Count -gt 0) {
+    throw 'A related product is already registered. Run installer tests in a clean Windows account or VM.'
+}
 $database = $windowsInstaller.OpenDatabase($MsiPath, 0)
+$modifyView = $database.OpenView("SELECT Value FROM Property WHERE Property = 'ARPNOMODIFY'")
+$modifyView.Execute()
+if ($null -ne $modifyView.Fetch()) { throw 'The package hides Modify in Windows Installed apps.' }
+$modifyView.Close()
+[void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($modifyView)
 $view = $database.OpenView("SELECT Value FROM Property WHERE Property = 'ProductCode'")
 $view.Execute()
 $record = $view.Fetch()
@@ -140,6 +148,20 @@ try {
     Assert-ExcelRegistration ([bool]$IncludeExcelIntegration) 2
     Assert-DuplicateTestRetention $duplicateRetained
     Assert-NoInstalledHelper $helper
+    if (-not $IncludeExcelIntegration) {
+        $workbookHash = (Get-FileHash -LiteralPath $output -Algorithm SHA256).Hash
+        $helperHash = (Get-FileHash -LiteralPath $helper -Algorithm SHA256).Hash
+        # Use the installed ProductCode, just as the Settings maintenance entry does.
+        # ADDLOCAL expresses the feature choice made in the interactive feature tree.
+        $modifyLog = Join-Path $logs 'modify-add-excel.log'
+        Run-Msi @('/i', $productCode, 'ADDLOCAL=ExcelIntegration', '/qn', '/norestart', '/L*V', $modifyLog) $modifyLog
+        Assert-ExcelRegistration $true
+        foreach ($key in $registryPaths[2..4]) { Assert-ShellHandler $key $clsid 'Modified' }
+        if ((Get-FileHash -LiteralPath $helper -Algorithm SHA256).Hash -ne $helperHash) { throw 'Adding Excel integration changed the installed core helper.' }
+        if ((Get-FileHash -LiteralPath $output -Algorithm SHA256).Hash -ne $workbookHash) { throw 'Adding Excel integration changed a user workbook.' }
+        Assert-DuplicateTestRetention $duplicateRetained
+        Write-Host 'Modified the core-only installation to add both Excel registrations and preserved Explorer, workbooks, sources and cache.'
+    }
 } catch {
     Write-Host ("Installer test failed before cleanup: " + $_.Exception.Message)
     Write-Host $_.ScriptStackTrace

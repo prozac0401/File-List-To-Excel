@@ -43,13 +43,13 @@ public sealed class FileCollectContractTests : IDisposable
         Assert.All(props.Values, value => Assert.InRange(value.Length, 1, 255));
         var table = Read(zip, "xl/tables/table1.xml");
         Assert.Equal("FileListTable1", (string?)table.Root?.Attribute("name"));
-        Assert.Equal("A1:N3", (string?)table.Root?.Attribute("ref"));
+        Assert.Equal("A3:N5", (string?)table.Root?.Attribute("ref"));
         Assert.Equal(new[] { FileCollectContract.ItemIdColumn, FileCollectContract.SourceRecordColumn },
             table.Descendants(Main + "tableColumn").TakeLast(2).Select(c => (string)c.Attribute("name")!));
         var sheet = Read(zip, "xl/worksheets/sheet1.xml");
         Assert.Equal(new[] { "13", "14" }, sheet.Descendants(Main + "col").Where(c => (string?)c.Attribute("hidden") == "1").Select(c => (string)c.Attribute("min")!));
         var ids = new HashSet<string>();
-        foreach (var (entry, row) in new[] { (first, 2), (second, 3) })
+        foreach (var (entry, row) in new[] { (first, 4), (second, 5) })
         {
             string id = Cell(sheet, $"M{row}"), json = Cell(sheet, $"N{row}");
             Assert.True(ids.Add(id));
@@ -113,11 +113,11 @@ public sealed class FileCollectContractTests : IDisposable
         SchemaValid(path);
         using var zip = ZipFile.OpenRead(path);
         var sheet = Read(zip, "xl/worksheets/sheet1.xml");
-        string json = Cell(sheet, "N2");
+        string json = Cell(sheet, "N4");
         Assert.InRange(json.Length, 1, FileCollectContract.MaxSourceRecordCharacters);
         Assert.True(FileCollectContract.TryParseSourceRecord(json, out var source, out _));
         Assert.Equal("unavailable", source!.Kind); Assert.Equal("SourceRecordTooLong", source.Reason);
-        Assert.Empty(source.AbsolutePath); Assert.Equal(Cell(sheet, "M2"), source.ItemId);
+        Assert.Empty(source.AbsolutePath); Assert.Equal(Cell(sheet, "M4"), source.ItemId);
         Assert.Contains("FileCollectUnavailable", Read(zip, "xl/worksheets/sheet2.xml").ToString());
     }
 

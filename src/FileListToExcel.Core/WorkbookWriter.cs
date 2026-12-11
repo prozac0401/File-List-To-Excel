@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.IO.Compression;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -7,7 +8,7 @@ using System.Xml;
 
 namespace FileListToExcel.Core;
 
-/// <summary>Streams OOXML without Office automation. Each Files sheet holds at most 65,000 links.</summary>
+/// <summary>Streams OOXML without Office automation. Each Files sheet holds at most 65,000 file rows.</summary>
 public sealed partial class WorkbookWriter
 {
     public const int RowsPerSheet = 65_000;
@@ -27,51 +28,80 @@ public sealed partial class WorkbookWriter
         Directory.CreateDirectory(parent);
         string staging = Path.Combine(parent, $".{Path.GetFileName(destination)}.{Guid.NewGuid():N}.partial");
         string errorSpool = Path.Combine(Path.GetTempPath(), $"FileListToExcel-errors-{Guid.NewGuid():N}.jsonl");
-        long entries = 0, errors = 0;
-        int fileSheets = 0;
+        string firstSheetSpool = Path.Combine(Path.GetTempPath(), $"FileListToExcel-rows-{Guid.NewGuid():N}.tmp");
+        long entries = 0, errors = 0, scanIssues = 0;
+        long firstScanIssue = 0, firstExportIssue = 0;
+        int fileSheets = 1;
         try
         {
             using (var errorStream = new FileStream(errorSpool, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 4096, FileOptions.DeleteOnClose))
             using (var errorWriter = new StreamWriter(errorStream, new UTF8Encoding(false), 4096, leaveOpen: true))
+            using (var firstRows = new FileStream(firstSheetSpool, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 65536, FileOptions.DeleteOnClose))
             using (var output = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             using (var archive = new ZipArchive(output, ZipArchiveMode.Create))
             {
-                var sheets = new List<SheetInfo>();
+                var firstInfo = new SheetInfo(1, "Files", Headers, "files");
+                var sheets = new List<SheetInfo> { firstInfo };
                 SheetBuilder? sheet = null;
                 var identity = new PathIdentity();
-                bool OwnTemporaryPath(string path) => identity.Same(path, staging) || identity.Same(path, errorSpool);
-                void LogError(ScanError error)
+                bool OwnTemporaryPath(string path) => identity.Same(path, staging) || identity.Same(path, errorSpool) || identity.Same(path, firstSheetSpool);
+                void LogError(ScanError error, bool fromScan = false)
                 {
                     errorWriter.WriteLine(JsonSerializer.Serialize(error));
+                    if (fromScan)
+                    {
+                        if (scanIssues == 0) firstScanIssue = errors;
+                        scanIssues++;
+                    }
+                    else if (errors == scanIssues) firstExportIssue = errors;
                     errors++;
                 }
                 SheetBuilder NextFilesSheet()
                 {
                     fileSheets++;
-                    var info = new SheetInfo(sheets.Count + 1, fileSheets == 1 ? "Files" : $"Files_{fileSheets}", Headers, "files");
+                    var info = new SheetInfo(sheets.Count + 1, $"Files_{fileSheets}", Headers, "files");
                     sheets.Add(info);
                     return new SheetBuilder(archive, info, Widths);
                 }
                 try
                 {
-                    sheet = NextFilesSheet();
+                    // The final counts belong above the first table. Spool only its rows so the
+                    // scanner still runs once and later worksheets can be written as they arrive.
+                    using var buffer = new BinaryWriter(firstRows, Encoding.UTF8, leaveOpen: true);
                     foreach (var item in items)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
                         // The destination may live inside a selected tree. Do not export our own work files.
-                        if (item.Error is not null && !OwnTemporaryPath(item.Error.Path)) LogError(item.Error);
+                        if (item.Error is not null && !OwnTemporaryPath(item.Error.Path)) LogError(item.Error, fromScan: true);
                         if (item.Entry is not { } entry || OwnTemporaryPath(entry.AbsolutePath)) continue;
-                        if (sheet.Rows == RowsPerSheet) { sheet.Dispose(); sheet = NextFilesSheet(); }
                         string? link = FileLink(entry.AbsolutePath);
                         if (link is null) LogError(new(entry.AbsolutePath, "HyperlinkUnavailable", "The full path is preserved, but Excel cannot represent this path as a hyperlink (invalid URI or more than 2,079 URI characters)."));
                         string itemId = Guid.NewGuid().ToString("D");
                         string sourceRecord = FileCollectContract.CreateSourceRecord(entry, itemId, out string? unavailableReason);
                         if (unavailableReason is not null) LogError(new(entry.AbsolutePath, "FileCollectUnavailable", $"선택 파일 복사 불가: {unavailableReason}. 기존 목록 조회는 사용할 수 있습니다."));
-                        sheet.WriteEntry(entry, link, itemId, sourceRecord);
+                        if (entries < RowsPerSheet) BufferFirstSheetRow(buffer, entry, link, itemId, sourceRecord);
+                        else
+                        {
+                            if (sheet is null || sheet.Rows == RowsPerSheet) { sheet?.Dispose(); sheet = NextFilesSheet(); }
+                            sheet.WriteEntry(entry, link, itemId, sourceRecord);
+                        }
                         entries++;
                     }
                 }
                 finally { sheet?.Dispose(); }
+                var notices = new List<(string Text, string? TargetLocation)>();
+                if (scanIssues > 0)
+                    notices.Add(($"읽거나 탐색하지 못한 항목이 있습니다. 오류 {scanIssues:N0}건 · 목록에 기록한 항목 {entries:N0}개 · 상세 보기", IssueLocation("Errors", firstScanIssue)));
+                if (errors > scanIssues)
+                    notices.Add(($"Excel 링크·복사 정보 경고 {errors - scanIssues:N0}건 · 상세 보기", IssueLocation("Errors", firstExportIssue)));
+                firstRows.Position = 0;
+                using (var reader = new BinaryReader(firstRows, Encoding.UTF8, leaveOpen: true))
+                using (var first = new SheetBuilder(archive, firstInfo, Widths, notices: notices))
+                    for (long i = 0; i < Math.Min(entries, RowsPerSheet); i++)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        ReplayFirstSheetRow(reader, first);
+                    }
                 errorWriter.Flush();
                 if (errors > 0)
                 {
@@ -113,6 +143,43 @@ public sealed partial class WorkbookWriter
         }
     }
 
+    // Use a length-prefixed UTF-16 row spool to preserve unusual file names (even unpaired
+    // surrogate code units), exact timestamps, and already-generated row IDs across replay.
+    private static void BufferFirstSheetRow(BinaryWriter writer, FileEntry entry, string? link, string itemId, string record)
+    {
+        void Text(string value)
+        {
+            writer.Write(value.Length);
+            writer.Write(MemoryMarshal.AsBytes(value.AsSpan()));
+        }
+        Text(entry.Name); Text(entry.Extension); writer.Write(entry.IsDirectory);
+        writer.Write(entry.SizeBytes.HasValue);
+        if (entry.SizeBytes is { } size) writer.Write(size);
+        writer.Write(entry.CreatedAt.ToBinary()); writer.Write(entry.ModifiedAt.ToBinary());
+        Text(entry.ParentName); Text(entry.AbsolutePath); Text(entry.RelativePath);
+        writer.Write(entry.Depth); writer.Write((int)entry.Attributes); Text(entry.RootPath);
+        Text(link ?? string.Empty); Text(itemId); Text(record);
+    }
+
+    private static void ReplayFirstSheetRow(BinaryReader reader, SheetBuilder sheet)
+    {
+        string Text() => string.Create(reader.ReadInt32(), reader, static (chars, source) =>
+            source.BaseStream.ReadExactly(MemoryMarshal.AsBytes(chars)));
+        var entry = new FileEntry(Name: Text(), Extension: Text(), IsDirectory: reader.ReadBoolean(),
+            SizeBytes: reader.ReadBoolean() ? reader.ReadInt64() : null, CreatedAt: DateTime.FromBinary(reader.ReadInt64()),
+            ModifiedAt: DateTime.FromBinary(reader.ReadInt64()), ParentName: Text(), AbsolutePath: Text(), RelativePath: Text(),
+            Depth: reader.ReadInt32(), Attributes: (FileAttributes)reader.ReadInt32(), RootPath: Text());
+        string link = Text();
+        sheet.WriteEntry(entry, link.Length == 0 ? null : link, Text(), Text());
+    }
+
+    private static string IssueLocation(string sheetName, long index)
+    {
+        long part = index / RowsPerSheet + 1;
+        string name = part == 1 ? sheetName : $"{sheetName}_{part}";
+        return $"'{name}'!A{index % RowsPerSheet + 2}";
+    }
+
     private sealed record SheetInfo(int Id, string Name, string[] Headers, string? CollectRole = null);
 
     private sealed partial class SheetBuilder : IDisposable
@@ -121,17 +188,20 @@ public sealed partial class WorkbookWriter
         private readonly SheetInfo info;
         private readonly XmlWriter writer;
         private readonly List<string> links = [];
+        private readonly List<(int Row, string? Location)> noticeRows = [];
         private readonly int headerRow;
         private readonly int linkColumn;
         private bool disposed;
         public int Rows { get; private set; }
 
         public SheetBuilder(ZipArchive archive, SheetInfo info, double[] widths, int linkColumn = 0,
-            IReadOnlyList<(string Label, string Value)>? metadata = null)
+            IReadOnlyList<(string Label, string Value)>? metadata = null,
+            IReadOnlyList<(string Text, string? TargetLocation)>? notices = null)
         {
             this.archive = archive; this.info = info;
             this.linkColumn = linkColumn;
-            headerRow = metadata is { Count: > 0 } ? metadata.Count + 2 : 1;
+            int preambleRows = (metadata?.Count ?? 0) + (notices?.Count ?? 0);
+            headerRow = preambleRows == 0 ? 1 : preambleRows + 2;
             writer = Xml(archive, $"xl/worksheets/sheet{info.Id}.xml");
             writer.WriteStartElement("worksheet", Main);
             writer.WriteAttributeString("xmlns", "r", null, Rel);
@@ -157,6 +227,19 @@ public sealed partial class WorkbookWriter
                     TextCell(writer, Cell(0, i + 1), metadata[i].Label);
                     TextCell(writer, Cell(1, i + 1), metadata[i].Value);
                     writer.WriteEndElement();
+                }
+            }
+            if (notices is not null)
+            {
+                int row = metadata?.Count ?? 0;
+                foreach (var (text, target) in notices)
+                {
+                    string cell = Cell(0, ++row);
+                    writer.WriteStartElement("row", Main);
+                    writer.WriteAttributeString("r", row.ToString(CultureInfo.InvariantCulture));
+                    TextCell(writer, cell, text, target is null ? 0 : 3);
+                    writer.WriteEndElement();
+                    noticeRows.Add((row, target));
                 }
             }
             writer.WriteStartElement("row", Main); writer.WriteAttributeString("r", headerRow.ToString(CultureInfo.InvariantCulture));
@@ -199,9 +282,29 @@ public sealed partial class WorkbookWriter
             if (disposed) return;
             disposed = true;
             writer.WriteEndElement(); // sheetData
-            if (links.Any(link => link.Length > 0))
+            if (noticeRows.Count > 0)
+            {
+                int lastVisible = info.Headers.Length - (info.CollectRole is null ? 1 : 3);
+                writer.WriteStartElement("mergeCells", Main);
+                writer.WriteAttributeString("count", noticeRows.Count.ToString(CultureInfo.InvariantCulture));
+                foreach (var (row, _) in noticeRows)
+                {
+                    writer.WriteStartElement("mergeCell", Main);
+                    writer.WriteAttributeString("ref", $"A{row}:{Cell(lastVisible, row)}");
+                    writer.WriteEndElement();
+                }
+                writer.WriteEndElement();
+            }
+            if (noticeRows.Any(notice => notice.Location is not null) || links.Any(link => link.Length > 0))
             {
                 writer.WriteStartElement("hyperlinks", Main);
+                foreach (var (row, location) in noticeRows)
+                {
+                    if (location is null) continue;
+                    writer.WriteStartElement("hyperlink", Main);
+                    Attr(writer, "ref", Cell(0, row), "location", location);
+                    writer.WriteEndElement();
+                }
                 for (int i = 0; i < links.Count; i++)
                 {
                     if (links[i].Length == 0) continue;

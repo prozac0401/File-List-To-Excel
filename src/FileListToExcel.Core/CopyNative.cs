@@ -157,7 +157,7 @@ internal static class CopyNative
             throw Error(Marshal.GetLastWin32Error());
         // Fail closed on filesystems that can silently discard ADS/MOTW or security metadata.
         if ((flags & 0x00040008) != 0x00040008)
-            throw new CollectSafetyException("DestinationMetadataUnsupported", "대상 파일시스템이 ADS/보안 속성 보존을 지원하지 않습니다. NTFS 등 지원 폴더를 선택하세요.");
+            throw new CollectSafetyException("DestinationMetadataUnsupported", "이 위치는 파일의 보안 정보를 보존할 수 없습니다. NTFS 드라이브의 폴더를 선택하세요.");
     }
 
     internal static void CopyFile(PlannedCopyFile item, string destination, SourceLease source, DirectoryGuard output,

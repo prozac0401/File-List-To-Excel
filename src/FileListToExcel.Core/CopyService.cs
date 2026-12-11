@@ -27,6 +27,7 @@ public sealed class CopyService
         ArgumentNullException.ThrowIfNull(plan);
         var outcomes = plan.Outcomes.ToList();
         string? outputDirectory = null;
+        string? destinationPreparationError = null;
         int completed = 0;
         long transferred = 0;
         try
@@ -78,11 +79,13 @@ public sealed class CopyService
         }
         catch (Exception ex) when (CopyNative.IsFileError(ex))
         {
+            if (outputDirectory is null) destinationPreparationError = ex.Message;
             var recorded = outcomes.Select(x => x.RowIndex).ToHashSet();
             foreach (var item in plan.EligibleFiles.Where(item => !recorded.Contains(item.RowIndex)))
                 outcomes.Add(Outcome(item, null, CopyStatus.Failed, CopyNative.ErrorCode(ex), "목적지 준비 실패: " + ex.Message));
         }
-        return Complete(outputDirectory, outcomes.OrderBy(x => x.RowIndex).ToArray(), token.IsCancellationRequested || outcomes.Any(x => x.Status == CopyStatus.Cancelled));
+        return Complete(outputDirectory, outcomes.OrderBy(x => x.RowIndex).ToArray(), token.IsCancellationRequested || outcomes.Any(x => x.Status == CopyStatus.Cancelled))
+            with { DestinationPreparationError = destinationPreparationError };
     }
 
     private static long SaturatingAdd(long a, long b) => b > long.MaxValue - a ? long.MaxValue : a + b;

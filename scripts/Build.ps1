@@ -196,7 +196,7 @@ try {
     $payloadFile = Join-Path $artifacts 'Payload.wxs'
     [IO.File]::WriteAllText($payloadFile, $payloadXml.ToString(), (New-Object Text.UTF8Encoding($false)))
     $msi = Join-Path $release "FileListToExcel-$Version-win-x64.msi"
-    $wixArguments = @('tool', 'run', 'wix', '--', 'build', 'installer/Product.wxs', $payloadFile, '-ext', 'WixToolset.Util.wixext/4.0.6', '-ext', 'WixToolset.UI.wixext/4.0.6', '-d', ('ExcelAddIn64=' + $excelDlls['x64']), '-d', ('ExcelAddIn32=' + $excelDlls['x86']), '-arch', 'x64', '-d', "ProductVersion=$Version", '-d', "ProjectUrl=$ProjectUrl", '-d', ('AppIcon=' + (Join-Path $repo 'src/FileListToExcel.App/app.ico')), '-o', $msi, '-wx')
+    $wixArguments = @('tool', 'run', 'wix', '--', 'build', 'installer/Product.wxs', $payloadFile, '-loc', 'installer/Completion.en-US.wxl', '-ext', 'WixToolset.Util.wixext/4.0.6', '-ext', 'WixToolset.UI.wixext/4.0.6', '-d', ('ExcelAddIn64=' + $excelDlls['x64']), '-d', ('ExcelAddIn32=' + $excelDlls['x86']), '-arch', 'x64', '-d', "ProductVersion=$Version", '-d', "ProjectUrl=$ProjectUrl", '-d', ('AppIcon=' + (Join-Path $repo 'src/FileListToExcel.App/app.ico')), '-o', $msi, '-wx')
     Invoke-Native $dotnet $wixArguments
     # Symbols help development but are not public installer assets.
     Get-ChildItem -LiteralPath $release -Filter '*.wixpdb' | Remove-Item -Force

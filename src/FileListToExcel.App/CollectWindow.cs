@@ -37,11 +37,20 @@ internal sealed class CollectWindow : Form
         status.Text = "취소 요청 중… 현재 네트워크/OS 호출이 끝날 때까지 시간이 걸릴 수 있습니다.";
     }
 
-    private async Task RunAsync()
+    private async Task RunAsync(CopyPlan? plan = null)
     {
         try
         {
-            var plan = await Task.Run(() => new CopyPlanner().BuildPlan(request.Rows, cancellation.Token));
+            if (plan is null)
+                plan = await Task.Run(() => new CopyPlanner().BuildPlan(request.Rows, cancellation.Token));
+            else
+            {
+                complete = false;
+                ClearActions();
+                actions.Controls.Add(cancel);
+                progressBar.Style = ProgressBarStyle.Marquee;
+                progressBar.Visible = true;
+            }
             CopyResult result;
             string? cancellationMessage = null;
             if (cancellation.IsCancellationRequested)
@@ -72,7 +81,7 @@ internal sealed class CollectWindow : Form
                     result = await new CopyService().CopyAsync(plan, destination, progress, cancellation.Token);
                 }
             }
-            ShowResult(result, plan.SelectedCount, cancellationMessage);
+            ShowResult(result, plan.SelectedCount, cancellationMessage, () => RunAsync(plan));
         }
         catch (Exception error)
         {
@@ -83,7 +92,7 @@ internal sealed class CollectWindow : Form
         }
     }
 
-    private void ShowResult(CopyResult result, int selected, string? cancellationMessage)
+    private void ShowResult(CopyResult result, int selected, string? cancellationMessage, Func<Task> chooseAnotherFolder)
     {
         complete = true;
         ExitCode = result.Cancelled ? 2 : result.FailedCount > 0 ? 1 : 0;
@@ -95,7 +104,10 @@ internal sealed class CollectWindow : Form
             if (result.CancelledCount == 0) cancellationMessage = "취소를 요청했을 때 모든 항목의 처리가 끝났습니다.";
             else if (result.CopiedCount > 0) cancellationMessage = "취소하기 전에 완료된 복사본은 모은 폴더에 있습니다.";
         }
-        status.Text = $"{selected:N0}개 선택 · {result.CopiedCount:N0}개 복사 완료\n제외 {excluded:N0}개 · 중복 선택 {duplicates:N0}개 · 실패 {result.FailedCount:N0}개 · 취소 {result.CancelledCount:N0}개" +
+        bool canChooseAnotherFolder = result.DestinationPreparationError is not null && !result.Cancelled;
+        status.Text = (canChooseAnotherFolder
+            ? $"선택한 위치에 복사를 시작할 수 없습니다.\n{result.DestinationPreparationError}\n\n선택한 {selected:N0}개 행을 유지한 채 다른 폴더를 고를 수 있습니다."
+            : $"{selected:N0}개 선택 · {result.CopiedCount:N0}개 복사 완료\n제외 {excluded:N0}개 · 중복 선택 {duplicates:N0}개 · 실패 {result.FailedCount:N0}개 · 취소 {result.CancelledCount:N0}개") +
             (cancellationMessage is null ? "" : "\n" + cancellationMessage) +
             (string.IsNullOrEmpty(result.OutputDirectory) ? "" : $"\n\n{result.OutputDirectory}") +
             (result.ReportError is null ? "" : $"\n{result.ReportError}");
@@ -104,6 +116,13 @@ internal sealed class CollectWindow : Form
             AddAction("모은 폴더 열기", () => Process.Start(new ProcessStartInfo("explorer.exe") { UseShellExecute = true, ArgumentList = { result.OutputDirectory } }));
         if (result.Outcomes.Count > 0)
             AddAction("작업 결과 보기", () => ShowReport(result));
+        if (canChooseAnotherFolder)
+        {
+            var retry = new Button { Text = "다른 폴더 선택", AutoSize = true };
+            retry.Click += async (_, _) => await chooseAnotherFolder();
+            actions.Controls.Add(retry);
+            retry.Select();
+        }
     }
 
     private void ShowReport(CopyResult result)
@@ -157,8 +176,13 @@ internal sealed class CollectWindow : Form
     private void ShowClose()
     {
         progressBar.Visible = false;
-        actions.Controls.Clear();
+        ClearActions();
         AddAction("닫기", Close);
+    }
+    private void ClearActions()
+    {
+        actions.Controls.Remove(cancel);
+        foreach (var button in actions.Controls.OfType<Button>().ToArray()) button.Dispose();
     }
     private void AddAction(string text, Action action)
     {
@@ -168,7 +192,7 @@ internal sealed class CollectWindow : Form
     }
     protected override void Dispose(bool disposing)
     {
-        if (disposing) cancellation.Dispose();
+        if (disposing) { cancellation.Dispose(); cancel.Dispose(); }
         base.Dispose(disposing);
     }
 }

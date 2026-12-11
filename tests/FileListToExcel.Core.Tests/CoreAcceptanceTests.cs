@@ -115,8 +115,8 @@ public sealed class CoreAcceptanceTests : IDisposable
     {
         string source = FileAt("=HYPERLINK & 한글 # _x0020_.txt");
         string destination = Path.Combine(directory, "out.xlsx");
-        var items = Scan(ScanMode.SelectedItems, source);
-        items.Add(new(Error: new(source, "AccessDenied", "읽기 오류 < & >")));
+        string missing = Path.Combine(directory, "누락 & 파일.txt");
+        var items = Scan(ScanMode.SelectedItems, source, missing);
         ExportResult result = new WorkbookWriter().Write(destination, items);
         Assert.Equal(1, result.EntryCount); Assert.Equal(1, result.ErrorCount);
         using (var document = SpreadsheetDocument.Open(destination, false))
@@ -127,15 +127,21 @@ public sealed class CoreAcceptanceTests : IDisposable
         using var zip = ZipFile.OpenRead(destination);
         var sheet = Read(zip, "xl/worksheets/sheet1.xml");
         Assert.Empty(sheet.Descendants(Main + "f"));
-        Assert.Equal("inlineStr", (string?)Cell(sheet, "A2").Attribute("t"));
-        Assert.Contains("_x005F_x0020_", Cell(sheet, "A2").Value);
-        Assert.Equal("3", Cell(sheet, "C2").Element(Main + "v")?.Value);
-        Assert.Null(Cell(sheet, "C2").Attribute("t"));
-        Assert.Equal("2", (string?)Cell(sheet, "E2").Attribute("s"));
-        Assert.True(double.Parse(Cell(sheet, "E2").Value, System.Globalization.CultureInfo.InvariantCulture) > 40000);
+        Assert.Contains("읽거나 탐색하지 못한 항목이 있습니다. 오류 1건 · 목록에 기록한 항목 1개", Cell(sheet, "A1").Value);
+        Assert.Equal("inlineStr", (string?)Cell(sheet, "A4").Attribute("t"));
+        Assert.Contains("_x005F_x0020_", Cell(sheet, "A4").Value);
+        Assert.Equal("3", Cell(sheet, "C4").Element(Main + "v")?.Value);
+        Assert.Null(Cell(sheet, "C4").Attribute("t"));
+        Assert.Equal("2", (string?)Cell(sheet, "E4").Attribute("s"));
+        Assert.True(double.Parse(Cell(sheet, "E4").Value, System.Globalization.CultureInfo.InvariantCulture) > 40000);
         Assert.Equal("frozen", (string?)sheet.Descendants(Main + "pane").Single().Attribute("state"));
-        Assert.Single(sheet.Descendants(Main + "hyperlink"));
+        var notice = Assert.Single(sheet.Descendants(Main + "hyperlink"), link => link.Attribute("location") is not null);
+        Assert.Equal("A1", (string?)notice.Attribute("ref"));
+        Assert.Equal("'Errors'!A2", (string?)notice.Attribute("location"));
+        Assert.Equal(missing, Cell(Read(zip, "xl/worksheets/sheet2.xml"), "A2").Value);
+        Assert.Equal("A4", (string?)Assert.Single(sheet.Descendants(Main + "hyperlink"), link => link.Attribute("location") is null).Attribute("ref"));
         var table = Read(zip, "xl/tables/table1.xml");
+        Assert.Equal("A3:N4", (string?)table.Root?.Attribute("ref"));
         Assert.NotNull(table.Descendants(Main + "autoFilter").SingleOrDefault());
         Assert.Equal(14, table.Descendants(Main + "tableColumn").Count());
         string rels = Read(zip, "xl/worksheets/_rels/sheet1.xml.rels").ToString();
@@ -153,17 +159,53 @@ public sealed class CoreAcceptanceTests : IDisposable
     }
 
     [Fact]
-    public void HyperlinkLimitSplitsSheetsWithoutDroppingRows()
+    public void EntirelyUnreadableSelectionShowsZeroEntriesAndAWorkingDetailLink()
+    {
+        string destination = Path.Combine(directory, "unavailable.xlsx");
+        string missing = Path.Combine(directory, "missing.txt");
+        var result = new WorkbookWriter().Write(destination, Scan(ScanMode.SelectedItems, missing));
+        Assert.Equal(0, result.EntryCount);
+        using var zip = ZipFile.OpenRead(destination);
+        var files = Read(zip, "xl/worksheets/sheet1.xml");
+        Assert.Contains("읽거나 탐색하지 못한 항목이 있습니다. 오류 1건 · 목록에 기록한 항목 0개", Cell(files, "A1").Value);
+        Assert.Equal("'Errors'!A2", (string?)Assert.Single(files.Descendants(Main + "hyperlink")).Attribute("location"));
+        Assert.Equal(missing, Cell(Read(zip, "xl/worksheets/sheet2.xml"), "A2").Value);
+        Assert.Equal("A3:N4", (string?)Read(zip, "xl/tables/table1.xml").Root?.Attribute("ref"));
+    }
+
+    [Fact]
+    public void ScanAndExportNoticesLinkToTheirOwnErrorRecords()
+    {
+        var longPath = Entry("long.txt") with { AbsolutePath = Path.Combine(directory, new string('a', 2200), "long.txt") };
+        string missing = Path.Combine(directory, "missing.txt");
+        string destination = Path.Combine(directory, "mixed.xlsx");
+        new WorkbookWriter().Write(destination, [new(longPath), new(Error: new(missing, "Missing", "원본 없음"))]);
+        using var zip = ZipFile.OpenRead(destination);
+        var files = Read(zip, "xl/worksheets/sheet1.xml");
+        var issues = Read(zip, "xl/worksheets/sheet2.xml");
+        var links = files.Descendants(Main + "hyperlink").ToDictionary(link => (string)link.Attribute("ref")!, link => (string?)link.Attribute("location"));
+        Assert.Contains("읽거나 탐색하지 못한 항목이 있습니다. 오류 1건", Cell(files, "A1").Value);
+        Assert.Equal("'Errors'!A3", links["A1"]);
+        Assert.Equal(missing, Cell(issues, "A3").Value);
+        Assert.Contains("Excel 링크·복사 정보 경고 1건", Cell(files, "A2").Value);
+        Assert.Equal("'Errors'!A2", links["A2"]);
+        Assert.Equal(longPath.AbsolutePath, Cell(issues, "A2").Value);
+        Assert.Equal("A4:N5", (string?)Read(zip, "xl/tables/table1.xml").Root?.Attribute("ref"));
+    }
+
+    [Fact]
+    public void HyperlinkLimitSplitsSheetsAndFirstNoticeIncludesLateErrors()
     {
         string destination = Path.Combine(directory, "large.xlsx");
         var row = Entry("sample.txt");
-        var items = Enumerable.Range(0, WorkbookWriter.RowsPerSheet + 1).Select(_ => new ScanItem(row));
+        var items = Enumerable.Range(0, WorkbookWriter.RowsPerSheet + 1).Select(_ => new ScanItem(row))
+            .Append(new(Error: new("late.txt", "Missing", "Late scan error")));
         var result = new WorkbookWriter().Write(destination, items);
         Assert.Equal(65001, result.EntryCount); Assert.Equal(2, result.FileSheetCount);
         using var zip = ZipFile.OpenRead(destination);
-        Assert.Equal(65000, CountElements(zip, "xl/worksheets/sheet1.xml", "hyperlink"));
+        Assert.Equal(65001, CountElements(zip, "xl/worksheets/sheet1.xml", "hyperlink")); // 65,000 file links + one notice
         Assert.Equal(1, CountElements(zip, "xl/worksheets/sheet2.xml", "hyperlink"));
-        Assert.Equal("A1:N65001", (string?)Read(zip, "xl/tables/table1.xml").Root?.Attribute("ref"));
+        Assert.Equal("A3:N65003", (string?)Read(zip, "xl/tables/table1.xml").Root?.Attribute("ref"));
         Assert.Equal("A1:N2", (string?)Read(zip, "xl/tables/table2.xml").Root?.Attribute("ref"));
     }
 
@@ -195,7 +237,10 @@ public sealed class CoreAcceptanceTests : IDisposable
         Assert.Equal(1, result.EntryCount); Assert.Equal(1, result.ErrorCount);
         using var zip = ZipFile.OpenRead(destination);
         var sheet = Read(zip, "xl/worksheets/sheet1.xml");
-        Assert.Equal(entry.AbsolutePath, Cell(sheet, "I2").Value); Assert.Empty(sheet.Descendants(Main + "hyperlink"));
+        Assert.Equal(entry.AbsolutePath, Cell(sheet, "I4").Value);
+        Assert.Contains("Excel 링크·복사 정보 경고 1건", Cell(sheet, "A1").Value);
+        Assert.DoesNotContain("읽거나 탐색하지 못한", Cell(sheet, "A1").Value);
+        Assert.Equal("'Errors'!A2", (string?)Assert.Single(sheet.Descendants(Main + "hyperlink")).Attribute("location"));
     }
 
     [Fact]

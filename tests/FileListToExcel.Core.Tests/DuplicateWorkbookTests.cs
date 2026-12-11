@@ -135,6 +135,11 @@ public sealed class DuplicateWorkbookTests : IDisposable
         Assert.Contains("확인된 범위", Cell(sheet, matches ? "A8" : "A4").Value);
         Assert.Contains("오류 1건 · Errors", Cell(sheet, matches ? "A9" : "A5").Value);
         Assert.Contains("건너뛴 항목 2건 · Skipped", Cell(sheet, matches ? "A10" : "A6").Value);
+        var links = sheet.Descendants(Main + "hyperlink").ToDictionary(
+            link => (string)link.Attribute("ref")!, link => (string?)link.Attribute("location"));
+        Assert.Equal("'Errors'!A2", links[matches ? "A9" : "A5"]);
+        Assert.Equal("'Skipped'!A2", links[matches ? "A10" : "A6"]);
+        Assert.Equal(matches ? "A5:J6" : "A1:M2", (string?)Read(zip, "xl/tables/table1.xml").Root?.Attribute("ref"));
     }
 
     [Theory]
@@ -153,7 +158,9 @@ public sealed class DuplicateWorkbookTests : IDisposable
         var sheet = Read(zip, "xl/worksheets/sheet1.xml");
         Assert.Contains("기준 파일을 검사할 수 없어", Cell(sheet, "A8").Value);
         Assert.Contains(reason == "offline" ? "Skipped" : "Errors", Cell(sheet, "A9").Value);
-        Assert.Empty(sheet.Descendants(Main + "hyperlink"));
+        var link = Assert.Single(sheet.Descendants(Main + "hyperlink"));
+        Assert.Equal("A9", (string?)link.Attribute("ref"));
+        Assert.Equal(reason == "offline" ? "'Skipped'!A2" : "'Errors'!A2", (string?)link.Attribute("location"));
     }
 
     [Fact]
@@ -183,6 +190,43 @@ public sealed class DuplicateWorkbookTests : IDisposable
         Assert.DoesNotContain("CloudOnly", errors.ToString()); Assert.Empty(errors.Descendants(Main + "f"));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PositivePartialResultsShowCountsAndLinkToTheMatchingIssueRows(bool matches)
+    {
+        var reference = File("reference");
+        var longPath = File("long") with { Entry = File("long").Entry with { AbsolutePath = Path.Combine(directory, new string('a', 2100)) } };
+        var result = Result([new(1, [reference, longPath, File("copy")])], matches ? reference : null,
+            errors: [new("unreadable", "AccessDenied", "권한 없음")], skipped: [new("remote", "CloudOnly", "온라인 전용")]);
+        string destination = Path.Combine(directory, "mixed-issues.xlsx");
+        var exported = new WorkbookWriter().WriteDuplicates(destination, result, matches);
+        Assert.Equal(matches ? 2 : 3, exported.EntryCount);
+        Assert.Equal(2, exported.ErrorCount);
+        SchemaValid(destination);
+        using var zip = ZipFile.OpenRead(destination);
+        Assert.Equal(new[] { matches ? "Matches" : "Duplicates", "Summary", "Errors", "Skipped" }, Sheets(zip));
+        var first = Read(zip, "xl/worksheets/sheet1.xml");
+        var links = first.Descendants(Main + "hyperlink").Where(link => link.Attribute("location") is not null)
+            .ToDictionary(link => (string)link.Attribute("location")!, link => Cell(first, (string)link.Attribute("ref")!).Value);
+        Assert.Equal(3, links.Count);
+        Assert.Contains("검사 오류 1건", links["'Errors'!A2"]);
+        Assert.Contains("건너뛴 항목 1건", links["'Skipped'!A2"]);
+        Assert.Contains("Excel 링크·복사 정보 경고 1건", links["'Errors'!A3"]);
+        Assert.Contains(first.Descendants(Main + "c"), cell => cell.Value.Contains("확인된 결과", StringComparison.Ordinal));
+        Assert.Equal("AccessDenied", Cell(Read(zip, "xl/worksheets/sheet3.xml"), "B2").Value);
+        Assert.Equal("HyperlinkUnavailable", Cell(Read(zip, "xl/worksheets/sheet3.xml"), "B3").Value);
+        Assert.Equal("CloudOnly", Cell(Read(zip, "xl/worksheets/sheet4.xml"), "B2").Value);
+        var rows = first.Descendants(Main + "row").ToArray();
+        var header = rows.Single(row => row.Elements(Main + "c").Any(cell => cell.Value == FileCollectContract.ItemIdColumn));
+        int headerRow = (int)header.Attribute("r")!;
+        var data = rows.Where(row => (int)row.Attribute("r")! > headerRow).ToArray();
+        Assert.Equal(exported.EntryCount, data.LongLength);
+        Assert.All(data, row => Assert.Contains(row.Elements(Main + "c"), cell => FileCollectContract.IsValidId(cell.Value)));
+        Assert.Equal($"A{headerRow}:{(matches ? "J" : "M")}{headerRow + data.Length}",
+            (string?)Read(zip, "xl/tables/table1.xml").Root?.Attribute("ref"));
+    }
+
     [Fact]
     public void UnrepresentableLinkKeepsPathAndAddsAnError()
     {
@@ -194,23 +238,28 @@ public sealed class DuplicateWorkbookTests : IDisposable
         using var zip = ZipFile.OpenRead(destination);
         var sheet = Read(zip, "xl/worksheets/sheet1.xml");
         Assert.Contains(sheet.Descendants(Main + "c"), cell => cell.Value == first.Entry.AbsolutePath);
-        Assert.Single(sheet.Descendants(Main + "hyperlink"));
+        Assert.Single(sheet.Descendants(Main + "hyperlink"), link => link.Attribute("location") is null);
+        var warning = Assert.Single(sheet.Descendants(Main + "hyperlink"), link => link.Attribute("location") is not null);
+        Assert.Equal("'Errors'!A2", (string?)warning.Attribute("location"));
+        Assert.Contains("Excel 링크·복사 정보 경고 1건", Cell(sheet, (string)warning.Attribute("ref")!).Value);
+        Assert.DoesNotContain("일부 항목을 검사하지 못했습니다", sheet.ToString());
         Assert.Contains("HyperlinkUnavailable", Read(zip, "xl/worksheets/sheet3.xml").ToString());
     }
 
     [Fact]
-    public void LargeDuplicateGroupSplitsAtHyperlinkLimitWithoutLosingRows()
+    public void SplitResultsKeepAllRowsAndShowLateExportWarningsOnTheFirstSheet()
     {
-        var files = Enumerable.Range(0, WorkbookWriter.RowsPerSheet + 1).Select(index => File($"file{index:D5}.txt", 1)).ToArray();
+        var files = Enumerable.Range(0, WorkbookWriter.RowsPerSheet + 2).Select(index => File($"file{index:D5}.txt", 1)).ToArray();
+        files[^1] = files[^1] with { Entry = files[^1].Entry with { AbsolutePath = Path.Combine(directory, new string('a', 2100)) } };
         string destination = Path.Combine(directory, "large.xlsx");
         var exported = new WorkbookWriter().WriteDuplicates(destination, Result([new(1, files)]));
-        Assert.Equal(65001, exported.EntryCount); Assert.Equal(2, exported.FileSheetCount);
+        Assert.Equal(65002, exported.EntryCount); Assert.Equal(2, exported.FileSheetCount); Assert.Equal(1, exported.ErrorCount);
         using var zip = ZipFile.OpenRead(destination);
         Assert.Equal(new[] { "Duplicates", "Duplicates_2", "Summary", "Errors", "Skipped" }, Sheets(zip));
-        Assert.Equal(65000, Count(zip, "xl/worksheets/sheet1.xml", "hyperlink"));
+        Assert.Equal(65001, Count(zip, "xl/worksheets/sheet1.xml", "hyperlink")); // 65,000 file links plus the notice
         Assert.Equal(1, Count(zip, "xl/worksheets/sheet2.xml", "hyperlink"));
-        Assert.Equal("A1:M65001", (string?)Read(zip, "xl/tables/table1.xml").Root?.Attribute("ref"));
-        Assert.Equal("A1:M2", (string?)Read(zip, "xl/tables/table2.xml").Root?.Attribute("ref"));
+        Assert.Equal("A3:M65003", (string?)Read(zip, "xl/tables/table1.xml").Root?.Attribute("ref"));
+        Assert.Equal("A1:M3", (string?)Read(zip, "xl/tables/table2.xml").Root?.Attribute("ref"));
     }
 
     [Fact]

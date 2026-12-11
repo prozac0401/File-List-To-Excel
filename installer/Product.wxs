@@ -14,7 +14,6 @@
     <Property Id="ARPHELPLINK" Value="$(var.ProjectUrl)/issues" />
     <Icon Id="AppIcon" SourceFile="$(var.AppIcon)" />
     <Property Id="ARPPRODUCTICON" Value="AppIcon" />
-    <Property Id="ARPNOMODIFY" Value="1" />
     <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
     <Property Id="REBOOT" Value="ReallySuppress" />
     <StandardDirectory Id="LocalAppDataFolder">
@@ -24,6 +23,9 @@
     </StandardDirectory>
     <ui:WixUI Id="WixUI_FeatureTree" />
     <WixVariable Id="WixUILicenseRtf" Value="installer/License.rtf" />
+    <Property Id="FltCompletionMessage" Value="마침(Finish)을 눌러 창을 닫으세요." />
+    <SetProperty Id="FltCompletionMessage" Value="열린 통합문서를 저장하고 Excel을 종료한 뒤 다시 여세요. 결과표 셀의 우클릭 메뉴에서 파일목록을 확인하세요."
+                 Before="ExecuteAction" Sequence="ui" Condition="&amp;ExcelIntegration = 3 AND !ExcelIntegration &lt;&gt; 3" />
     <Property Id="FLTEXCELLOADBEHAVIOR" Value="3" />
     <Property Id="EXISTINGFLTEXCELLOADBEHAVIOR">
       <RegistrySearch Id="ExistingExcelLoadBehavior" Root="HKCU" Key="Software\Microsoft\Office\Excel\Addins\FileListToExcel.ExcelAddIn" Name="LoadBehavior" Type="raw" Bitness="always64" />

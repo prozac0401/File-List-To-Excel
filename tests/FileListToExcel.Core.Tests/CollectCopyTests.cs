@@ -223,15 +223,24 @@ public sealed class CollectCopyTests : IDisposable
     }
 
     [Fact]
-    public async Task DestinationCancellationAndInvalidDestinationProducePerRowReports()
+    public async Task DestinationFailureKeepsPlanForRetryAndRechecksChangedSources()
     {
         var plan = new CopyPlanner().BuildPlan([Row(Source("one")), Row(Source("two"))]);
         var cancelled = await new CopyService().RecordCancelledAsync(plan);
         if (cancelled.ReportPath is not null) reports.Add(cancelled.ReportPath);
         Assert.Null(cancelled.OutputDirectory); Assert.Equal(2, cancelled.CancelledCount); Assert.NotNull(cancelled.ReportPath);
+        Assert.Null(cancelled.DestinationPreparationError);
         var invalid = await new CopyService().CopyAsync(plan, Path.Combine(directory, "does-not-exist"));
         if (invalid.ReportPath is not null) reports.Add(invalid.ReportPath);
         Assert.Equal(2, invalid.FailedCount); Assert.Null(invalid.OutputDirectory); Assert.NotNull(invalid.ReportPath);
+        Assert.False(string.IsNullOrWhiteSpace(invalid.DestinationPreparationError));
+
+        File.AppendAllText(Path.Combine(directory, "two"), "changed before retry");
+        var retried = await Copy(plan);
+        Assert.Null(retried.DestinationPreparationError);
+        Assert.Equal(1, retried.CopiedCount);
+        Assert.Equal("ChangedSinceList", retried.Outcomes[1].Code);
+        Assert.Equal("one", Path.GetFileName(Assert.Single(Directory.GetFiles(retried.OutputDirectory!))));
     }
 
     [Fact]
@@ -269,6 +278,7 @@ public sealed class CollectCopyTests : IDisposable
             injected = true;
         }));
         Assert.Equal(1, result.CopiedCount); Assert.Equal(1, result.FailedCount);
+        Assert.Null(result.DestinationPreparationError);
         Assert.Equal("DestinationExists", result.Outcomes[1].Code);
         Assert.Equal("another owner's output", File.ReadAllText(Path.Combine(result.OutputDirectory!, "second.bin")));
     }

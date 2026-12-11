@@ -38,6 +38,8 @@ public sealed class CopyPlan
 public sealed record CopyResult(string? OutputDirectory, string? ReportPath, IReadOnlyList<CopyOutcome> Outcomes, bool Cancelled,
     string? ReportError = null)
 {
+    /// <summary>Set only when the destination could not be prepared before the output folder was created.</summary>
+    public string? DestinationPreparationError { get; init; }
     public int CopiedCount => Outcomes.Count(x => x.Status == CopyStatus.Copied);
     public int FailedCount => Outcomes.Count(x => x.Status == CopyStatus.Failed);
     public int ExcludedCount => Outcomes.Count(x => x.Status is CopyStatus.Excluded or CopyStatus.Duplicate);

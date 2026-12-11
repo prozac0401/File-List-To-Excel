@@ -84,7 +84,10 @@ public sealed class CollectReportGridTests
         {
             var request = new CollectRequest(Guid.NewGuid(), Guid.NewGuid(), "FileListTable1", []);
             using var window = (Form)Activator.CreateInstance(Window, BindingFlags.NonPublic | BindingFlags.Instance, null, [request], null)!;
-            Window.GetMethod("ShowResult", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(window, [result, result.Outcomes.Count, cancellationMessage]);
+            Window.GetMethod("ShowResult", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(window,
+                [result, result.Outcomes.Count, cancellationMessage, (Func<Task>)(() => Task.CompletedTask)]);
+            var actions = window.Controls.OfType<FlowLayoutPanel>().Single().Controls.OfType<Button>();
+            Assert.Equal(result.DestinationPreparationError is not null && !result.Cancelled, actions.Any(b => b.Text == "다른 폴더 선택"));
             // Check the control's own visibility independent of its unshown parent.
             using var progress = window.Controls.OfType<ProgressBar>().Single();
             window.Controls.Remove(progress);
@@ -102,5 +105,10 @@ public sealed class CollectReportGridTests
         Assert.Contains("목적 폴더 선택을 취소했습니다.", early);
         Assert.DoesNotContain("완료된 복사본", early);
         Assert.Contains("취소 0개", Summary(Result(false, CopyStatus.Copied)));
+        var badFolder = Result(false, CopyStatus.Failed, CopyStatus.Failed) with { DestinationPreparationError = "NTFS 드라이브의 폴더를 선택하세요." };
+        string retry = Summary(badFolder);
+        Assert.Contains(badFolder.DestinationPreparationError!, retry);
+        Assert.Contains("선택한 2개 행", retry);
+        Assert.DoesNotContain("실패 2개", retry);
     });
 }

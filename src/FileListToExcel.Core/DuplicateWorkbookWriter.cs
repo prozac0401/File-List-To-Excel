@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.IO.Compression;
+using System.Text;
 
 namespace FileListToExcel.Core;
 
@@ -20,7 +21,7 @@ public sealed partial class WorkbookWriter
         string staging = Path.Combine(parent, $".{Path.GetFileName(destination)}.{Guid.NewGuid():N}.partial");
         var errors = result.Errors.ToList();
         long rowCount = 0;
-        int resultSheets = 0;
+        int resultSheets = 1;
         var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
         var identity = new PathIdentity();
         try
@@ -28,44 +29,74 @@ public sealed partial class WorkbookWriter
             using (var output = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             using (var archive = new ZipArchive(output, ZipArchiveMode.Create))
             {
-                var sheets = new List<SheetInfo>();
+                string resultName = matches ? "Matches" : "Duplicates";
+                var firstInfo = new SheetInfo(1, resultName, matches ? MatchHeaders : DuplicateHeaders, matches ? "matches" : "duplicates");
+                var sheets = new List<SheetInfo> { firstInfo };
                 IReadOnlyList<(string Label, string Value)>? metadata = matches ?
                 [
                     ("기준 파일", result.ReferenceFile?.Entry.AbsolutePath ?? "검사할 수 없음 — Errors/Skipped 확인"),
                     ("크기", result.ReferenceFile?.Entry.SizeBytes is { } size ? FileSizeFormatter.Format(size) : "알 수 없음"),
                     ("SHA-256", result.ReferenceFile?.FullSha256 ?? "미계산 (비교 후보 없음 또는 검사 불가)")
                 ] : null;
+                SheetBuilder OpenResultSheet(SheetInfo info, IReadOnlyList<(string Text, string? TargetLocation)>? notices = null) =>
+                    new(archive, info,
+                        matches ? [36, 12, 18, 16, 22, 45, 70, 68, 38, 80] : [10, 14, 24, 36, 12, 18, 16, 22, 45, 70, 68, 38, 80],
+                        matches ? 0 : 3, metadata, notices);
                 SheetBuilder NextResultSheet()
                 {
                     resultSheets++;
-                    string name = matches ? "Matches" : "Duplicates";
-                    var info = new SheetInfo(sheets.Count + 1, resultSheets == 1 ? name : $"{name}_{resultSheets}", matches ? MatchHeaders : DuplicateHeaders, matches ? "matches" : "duplicates");
+                    var info = firstInfo with { Id = sheets.Count + 1, Name = $"{resultName}_{resultSheets}" };
                     sheets.Add(info);
-                    return new SheetBuilder(archive, info,
-                        matches ? [36, 12, 18, 16, 22, 45, 70, 68, 38, 80] : [10, 14, 24, 36, 12, 18, 16, 22, 45, 70, 68, 38, 80],
-                        matches ? 0 : 3, metadata);
+                    return OpenResultSheet(info);
                 }
+                // Only the first sheet needs final issue counts. Keep references into the scan result
+                // and spool its already-encoded row fields so long paths cannot exhaust memory.
+                var firstRows = new List<(DuplicateGroup Group, DuplicateFile File)>();
+                string spoolPath = Path.Combine(Path.GetTempPath(), $"FileListToExcel-duplicate-rows-{Guid.NewGuid():N}.tmp");
+                using var spool = new FileStream(spoolPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 65536, FileOptions.DeleteOnClose);
                 SheetBuilder? sheet = null;
                 try
                 {
-                    sheet = NextResultSheet();
+                    using var buffer = new BinaryWriter(spool, Encoding.UTF8, leaveOpen: true);
                     foreach (var group in result.Groups.OrderByDescending(group => group.RecoverableBytes).ThenBy(group => group.GroupId))
                     foreach (var file in group.Files.OrderBy(file => file.Entry.RelativePath, comparer).ThenBy(file => file.Entry.AbsolutePath, comparer))
                     {
                         cancellationToken.ThrowIfCancellationRequested();
                         if (matches && result.ReferenceFile is { } reference && identity.Same(file.Entry.AbsolutePath, reference.Entry.AbsolutePath)) continue;
-                        if (sheet.Rows == RowsPerSheet) { sheet.Dispose(); sheet = NextResultSheet(); }
                         var link = FileLink(file.Entry.AbsolutePath);
                         if (link is null) errors.Add(new(file.Entry.AbsolutePath, "HyperlinkUnavailable", "전체경로는 보존했지만 Excel 하이퍼링크로 표현할 수 없습니다."));
                         string itemId = Guid.NewGuid().ToString("D");
                         string sourceRecord = FileCollectContract.CreateSourceRecord(file.Entry, itemId, out string? unavailableReason);
                         if (unavailableReason is not null) errors.Add(new(file.Entry.AbsolutePath, "FileCollectUnavailable", $"선택 파일 복사 불가: {unavailableReason}. 기존 목록 조회는 사용할 수 있습니다."));
-                        sheet.WriteDuplicate(group, file, link, matches, itemId, sourceRecord);
+                        if (rowCount < RowsPerSheet)
+                        {
+                            firstRows.Add((group, file));
+                            buffer.Write(link ?? string.Empty);
+                            buffer.Write(itemId);
+                            buffer.Write(sourceRecord);
+                        }
+                        else
+                        {
+                            if (sheet is null || sheet.Rows == RowsPerSheet) { sheet?.Dispose(); sheet = NextResultSheet(); }
+                            sheet.WriteDuplicate(group, file, link, matches, itemId, sourceRecord);
+                        }
                         rowCount++;
                     }
-                    if (rowCount == 0) sheet.WriteEmptyDuplicateNotice(result, matches);
                 }
                 finally { sheet?.Dispose(); }
+
+                spool.Position = 0;
+                using (var reader = new BinaryReader(spool, Encoding.UTF8, leaveOpen: true))
+                using (var first = OpenResultSheet(firstInfo, rowCount == 0 ? null : DuplicateNotices(result, errors.Count - result.Errors.Count)))
+                {
+                    foreach (var (group, file) in firstRows)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        string link = reader.ReadString();
+                        first.WriteDuplicate(group, file, link.Length == 0 ? null : link, matches, reader.ReadString(), reader.ReadString());
+                    }
+                    if (rowCount == 0) first.WriteEmptyDuplicateNotice(result, matches);
+                }
 
                 var summaryInfo = new SheetInfo(sheets.Count + 1, "Summary", ["항목", "값"]);
                 sheets.Add(summaryInfo);
@@ -129,6 +160,20 @@ public sealed partial class WorkbookWriter
         }
     }
 
+    private static List<(string Text, string? TargetLocation)> DuplicateNotices(DuplicateResult result, int exportWarnings)
+    {
+        var notices = new List<(string, string?)>();
+        if (result.Errors.Count > 0 || result.Skipped.Count > 0)
+            notices.Add(("일부 항목을 검사하지 못했습니다. 확인된 결과를 표시합니다.", null));
+        if (result.Errors.Count > 0)
+            notices.Add(($"검사 오류 {result.Errors.Count:N0}건 · 상세 보기", IssueLocation("Errors", 0)));
+        if (result.Skipped.Count > 0)
+            notices.Add(($"건너뛴 항목 {result.Skipped.Count:N0}건 · 상세 보기", IssueLocation("Skipped", 0)));
+        if (exportWarnings > 0)
+            notices.Add(($"Excel 링크·복사 정보 경고 {exportWarnings:N0}건 · 상세 보기", IssueLocation("Errors", result.Errors.Count)));
+        return notices;
+    }
+
     private sealed partial class SheetBuilder
     {
         public void WriteEmptyDuplicateNotice(DuplicateResult result, bool matches)
@@ -151,14 +196,15 @@ public sealed partial class WorkbookWriter
                 _ => "내용이 같은 파일이 없습니다."
             };
             WriteLine(message);
-            if (result.Errors.Count > 0) WriteLine($"오류 {result.Errors.Count:N0}건 · Errors 시트에서 확인하세요.");
-            if (result.Skipped.Count > 0) WriteLine($"건너뛴 항목 {result.Skipped.Count:N0}건 · Skipped 시트에서 확인하세요.");
+            if (result.Errors.Count > 0) WriteLine($"오류 {result.Errors.Count:N0}건 · Errors 시트에서 확인하세요.", IssueLocation("Errors", 0));
+            if (result.Skipped.Count > 0) WriteLine($"건너뛴 항목 {result.Skipped.Count:N0}건 · Skipped 시트에서 확인하세요.", IssueLocation("Skipped", 0));
 
-            void WriteLine(string text)
+            void WriteLine(string text, string? target = null)
             {
                 writer.WriteStartElement("row", Main);
                 writer.WriteAttributeString("r", row.ToString(CultureInfo.InvariantCulture));
-                TextCell(writer, Cell(0, row), text);
+                TextCell(writer, Cell(0, row), text, target is null ? 0 : 3);
+                if (target is not null) noticeRows.Add((row, target));
                 writer.WriteEndElement();
                 row++;
             }
